@@ -3801,6 +3801,8 @@ module.exports = {
     },
     {
       name: 'open_local_item',
+      target: 'client',
+      clientType: 'desktop',
       description: 'Abre pasta, arquivo ou programa pelo caminho absoluto. Use APENAS com caminho absoluto retornado pelo search_local_items. Nunca trava: responde em segundos mesmo se o app ja estiver aberto. Depois de abrir, a janela ja vem lida no proprio resultado (use as refs direto); so chame desktop_snapshot se o resultado nao trouxer a tela.',
       parameters: {
         type: 'object',
@@ -3813,6 +3815,8 @@ module.exports = {
     },
     {
       name: 'desktop_launch',
+      target: 'client',
+      clientType: 'desktop',
       description: 'Opens any PROGRAM via Windows Search (Start menu): presses the Windows key, types the name and confirms. Needs no snapshot and no focused window. Prefers a background direct launch; the keystroke fallback needs allowForeground:true after the user confirms, unless the guardrails allow it. For FILES and FOLDERS use search_local_items instead. When the request also contains a web address, call this tool with just the program name, then take a desktop_snapshot and navigate step by step: type the address into the address bar (desktop_type with submit:true) or focus it with desktop_press ^l first.',
       parameters: {
         type: 'object',
@@ -3825,6 +3829,8 @@ module.exports = {
     },
     {
       name: 'desktop_snapshot',
+      target: 'client',
+      clientType: 'desktop',
       description: 'Reads a window through the Windows accessibility tree and lists clickable elements as numbered refs. Defaults to the task window (bound by launch/act), so user clicks elsewhere don\'t hijack the read; without a bound task reads the foreground window. Use scope:"desktop" for the whole desktop, or apps:["Name"] to force a program even behind the foreground. Call it at the start of a task or when the last result did not carry a fresh screen: every action result already brings the new screen with the new refs. Element analysis must use this tree, never pixel coordinates.',
       parameters: {
         type: 'object',
@@ -3837,6 +3843,8 @@ module.exports = {
     },
     {
       name: 'desktop_find',
+      target: 'client',
+      clientType: 'desktop',
       description: 'Searches the last desktop_snapshot for an element by visible name. Returns matching refs. On a miss, take one fresh desktop_snapshot instead of searching again.',
       parameters: {
         type: 'object',
@@ -3850,6 +3858,8 @@ module.exports = {
     },
     {
       name: 'desktop_click',
+      target: 'client',
+      clientType: 'desktop',
       description: 'Clicks an element from a desktop_snapshot by ref, preferring a background accessibility pattern that never moves the real cursor. Foreground takeover needs explicit user consent. The result already carries the fresh screen with the new refs; on failure it also brings the current screen so you can fix the target and retry in the same round.',
       parameters: {
         type: 'object',
@@ -3863,6 +3873,8 @@ module.exports = {
     },
     {
       name: 'desktop_type',
+      target: 'client',
+      clientType: 'desktop',
       description: 'Types text into an element from a desktop_snapshot by ref, preferring a background value pattern. The result already carries the fresh screen with the new refs (a submitted web address settles first, then the loaded page comes back).',
       parameters: {
         type: 'object',
@@ -3878,6 +3890,8 @@ module.exports = {
     },
     {
       name: 'desktop_press',
+      target: 'client',
+      clientType: 'desktop',
       description: 'Presses a key while an element from a desktop_snapshot has focus. Keys use SendKeys syntax, e.g. {ENTER}, {TAB}, ^c. Foreground keys need explicit user consent. The result already carries the fresh screen with the new refs.',
       parameters: {
         type: 'object',
@@ -3948,6 +3962,8 @@ module.exports = {
     },
     {
       name: 'desktop_describe',
+      target: 'client',
+      clientType: 'desktop',
       description: 'Looks at a screen or a program window and describes it in detail, or answers a question about what is visible. Use when the user asks what is on screen, or to orient in a tricky opaque area (canvas, custom UI). Nothing is written to disk. Needs a vision-capable model; otherwise explains the limit.',
       parameters: {
         type: 'object',
@@ -3960,6 +3976,8 @@ module.exports = {
     },
     {
       name: 'desktop_screenshot',
+      target: 'client',
+      clientType: 'desktop',
       description: 'Print/screenshot of the computer SCREEN: saves a JPEG file on disk, nothing appears in chat. A plain print is scope:"display" (ONE screen — the one in use; screen picks another monitor); use "all" only when the user asks for every monitor, or "window" with app for one program window (works behind the foreground). Returns the absolute file path(s): show them with desktop_show_image, or pass a path to a tool that accepts a file (e-mail attachment, documents).',
       parameters: {
         type: 'object',
@@ -3972,6 +3990,8 @@ module.exports = {
     },
     {
       name: 'desktop_show_image',
+      target: 'client',
+      clientType: 'desktop',
       description: 'Shows captured screenshots/prints to the USER as image cards in chat. Use when the user wants to SEE a print: take it first with desktop_screenshot and pass the returned path(s) here. Accepts absolute paths (any image on this computer) or a file name inside the captures folder.',
       parameters: {
         type: 'object',
