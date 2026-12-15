@@ -17,11 +17,11 @@ function isSupported() {
   return process.platform === 'win32'
 }
 
-function scriptPath(name) {
+function scriptPath(name: string) {
   return nodePath.join(__dirname, 'scripts', name)
 }
 
-function parseJsonOutput(stdout) {
+function parseJsonOutput(stdout: unknown): any {
   const text = String(stdout || '').trim()
   if (!text) throw new Error('Empty automation output')
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
@@ -36,7 +36,7 @@ function parseJsonOutput(stdout) {
   throw new Error('Could not parse automation output')
 }
 
-function runScript(name, args, timeoutMs) {
+function runScript(name: string, args?: string[], timeoutMs?: number): Promise<any> {
   return new Promise((resolve, reject) => {
     if (!isSupported()) {
       reject(new Error('NOT_SUPPORTED'))
@@ -52,7 +52,7 @@ function runScript(name, args, timeoutMs) {
       timeout: timeoutMs || DUMP_TIMEOUT_MS,
       maxBuffer: 16 * 1024 * 1024,
       windowsHide: true,
-    }, (err, stdout, stderr) => {
+    }, (err: any, stdout: any, stderr: any) => {
       if (err) {
         const detail = String(stderr || err.message || '').slice(0, 500)
         reject(new Error(`Automation script failed: ${detail}`))
@@ -64,7 +64,7 @@ function runScript(name, args, timeoutMs) {
         reject(parseErr)
       }
     })
-    child.on('error', (spawnErr) => {
+    child.on('error', (spawnErr: any) => {
       reject(new Error(`Could not start automation: ${spawnErr.message}`))
     })
   })
@@ -75,7 +75,7 @@ function runScript(name, args, timeoutMs) {
  * 'desktop' (whole desktop, heavier). Pass a window handle to read that
  * window instead of the foreground one; 0/omitted keeps foreground.
  */
-function dumpTree(scope, hwnd) {
+function dumpTree(scope: unknown, hwnd?: unknown): Promise<any> {
   const safeScope = scope === 'desktop' ? 'desktop' : 'active'
   const args = [
     '-Scope', safeScope,
@@ -100,7 +100,7 @@ function listWindows() {
  * action: { path, action: 'invoke'|'click'|'setvalue'|'sendkeys'|'press',
  *           text?, submit?, key? }
  */
-function invokeAction(action) {
+function invokeAction(action: unknown): Promise<any> {
   return runScript('invoke-uia.ps1', [
     '-PayloadJson', JSON.stringify(action || {}),
   ], INVOKE_TIMEOUT_MS)
@@ -115,16 +115,17 @@ const ACT_TIMEOUT_MS = 25000
  * action: { findName?, findRole?, action, text?, submit?, key?,
  *           returnTree?, maxDepth?, maxNodes? }
  */
-function actOnTree(action) {
+function actOnTree(action: unknown): Promise<any> {
+  const payload = action && typeof action === 'object' ? (action as Record<string, unknown>) : {}
   return runScript('invoke-uia.ps1', [
-    '-PayloadJson', JSON.stringify({ returnTree: true, ...(action || {}) }),
+    '-PayloadJson', JSON.stringify({ returnTree: true, ...payload }),
   ], ACT_TIMEOUT_MS)
 }
 
 /**
  * Downscales a JPEG/PNG buffer to a small JPEG buffer (pure JS).
  */
-function downscaleShot(jpeg, shot, maxWidth, quality) {
+function downscaleShot(jpeg: any, shot: any, maxWidth: number, quality: number): any {
   const decoded = jpeg.decode(shot, { maxMemoryUsageInMB: 512 })
   const srcW = decoded.width
   const srcH = decoded.height
@@ -151,7 +152,7 @@ function downscaleShot(jpeg, shot, maxWidth, quality) {
  * Downscales a JPEG buffer to a small JPEG buffer (pure JS). Callers pass the
  * max width/quality policy; omitted values keep the replay default.
  */
-function downscaleBuffer(buffer, maxWidth, quality) {
+function downscaleBuffer(buffer: any, maxWidth?: number, quality?: number): any {
   const jpeg = require('jpeg-js')
   return downscaleShot(
     jpeg,
@@ -165,7 +166,7 @@ function downscaleBuffer(buffer, maxWidth, quality) {
  * Downscales any JPEG buffer under an explicit visual policy. Returns null
  * when the buffer cannot be decoded, so callers can fall back to the original.
  */
-function downscaleJpegToLimit(buffer, maxWidth, quality) {
+function downscaleJpegToLimit(buffer: any, maxWidth: number, quality: number): any {
   try {
     return downscaleBuffer(buffer, maxWidth, quality)
   } catch {
@@ -179,7 +180,7 @@ function downscaleJpegToLimit(buffer, maxWidth, quality) {
  * that is out of range returns null so the caller decides between refusing
  * the call and capturing the primary display.
  */
-function resolveDisplayEntry(displays, screen) {
+function resolveDisplayEntry(displays: unknown, screen?: unknown): any {
   const list = Array.isArray(displays) ? displays : []
   if (list.length === 0) return null
   if (screen === undefined || screen === null || screen === '') {
@@ -205,7 +206,7 @@ async function listDisplays() {
  * Pure: index of the display containing `point`, or -1 when none does.
  * Used to translate the foreground window center into a display index.
  */
-function pickDisplayIndexByPoint(displays, point) {
+function pickDisplayIndexByPoint(displays: unknown, point: any): number {
   const list = Array.isArray(displays) ? displays : []
   if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return -1
   for (let i = 0; i < list.length; i++) {
@@ -228,7 +229,7 @@ function pickDisplayIndexByPoint(displays, point) {
  * Returns -1 when it cannot be determined (single display, script failure,
  * minimized window): callers fall back to the default display.
  */
-async function foregroundDisplayIndex(displays) {
+async function foregroundDisplayIndex(displays: unknown): Promise<number> {
   if (!Array.isArray(displays) || displays.length < 2) return -1
   let res: any = null
   try {
@@ -249,7 +250,7 @@ async function foregroundDisplayIndex(displays) {
  * With no explicit `screen` and `preferForeground`, the screen in use wins.
  * Returns { ok, buffer, display, name } or { ok: false, error }.
  */
-async function captureDisplayBuffer(opts) {
+async function captureDisplayBuffer(opts?: any): Promise<any> {
   const settings = opts && typeof opts === 'object' ? opts : {}
   try {
     const displayList = await listDisplays()
@@ -288,7 +289,7 @@ async function captureDisplayBuffer(opts) {
  * Captures one display to outPath as a small JPEG.
  * Returns { ok, path, display, name } — never throws for capture failures.
  */
-async function captureDisplayToFile(outPath, opts) {
+async function captureDisplayToFile(outPath: unknown, opts?: any): Promise<any> {
   const dest = String(outPath || '')
   if (!dest) return { ok: false, error: 'Empty output path' }
   const shot = await captureDisplayBuffer(opts)
@@ -308,7 +309,7 @@ async function captureDisplayToFile(outPath, opts) {
  * opts: { screen?: 0-based display index, maxWidth?, quality? }.
  * Returns { ok, dataUrl, display, name }.
  */
-async function captureDisplayDataUrl(screen, opts) {
+async function captureDisplayDataUrl(screen?: unknown, opts?: any): Promise<any> {
   const settings = { ...(opts && typeof opts === 'object' ? opts : {}) }
   if (settings.screen === undefined && screen !== undefined) settings.screen = screen
   const shot = await captureDisplayBuffer(settings)
@@ -326,7 +327,7 @@ async function captureDisplayDataUrl(screen, opts) {
  * capture-window script (PrintWindow first, screen-region fallback).
  * opts: { maxWidth?, quality? }. Returns { ok, path, width, height, method }.
  */
-async function captureWindowToFile(hwnd, outPath, opts) {
+async function captureWindowToFile(hwnd: unknown, outPath: unknown, opts?: any): Promise<any> {
   const id = Math.trunc(Number(hwnd) || 0)
   if (id <= 0) return { ok: false, error: 'Invalid window handle' }
   const dest = String(outPath || '')
@@ -362,7 +363,7 @@ async function captureWindowToFile(hwnd, outPath, opts) {
  * since the capture script returns the image on disk).
  * Returns { ok, dataUrl, width, height }.
  */
-async function captureWindowDataUrl(hwnd, opts) {
+async function captureWindowDataUrl(hwnd: unknown, opts?: any): Promise<any> {
   const fs = require('node:fs')
   const tmp = nodePath.join(
     nodeOs.tmpdir(),
@@ -396,7 +397,7 @@ async function captureWindowDataUrl(hwnd, opts) {
  * {image_base64, prompt, max_tokens}). Returns {ok, text} or
  * {ok:false, unavailable:true, error} when no vision model is on.
  */
-async function describeImage(question, dataUrl) {
+async function describeImage(question: unknown, dataUrl: unknown): Promise<any> {
   const apiUrl = String(process.env.MOMAI_API_URL || '').replace(/\/$/, '')
   const token = String(process.env.MOMAI_SESSION_TOKEN || '')
   if (!apiUrl) return { ok: false, unavailable: true, error: 'Host API URL unavailable' }
