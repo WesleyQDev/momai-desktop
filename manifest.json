@@ -5,11 +5,11 @@
   "description": "Abra programas e automatize tarefas: a MomAI enxerga os botões da tela e mostra cada passo.",
   "category": "utility",
   "tags": [
-    "launcher",
+    "lançador",
     "programas",
     "pastas",
     "desktop",
-    "automacao",
+    "automação",
     "acessibilidade"
   ],
   "readme": {
@@ -583,7 +583,7 @@
   "storage": {
     "description": "Indice local de programas, preferencias do Desktop (lista de apps, limites, modo de aprovacao e replay) no armazenamento do MomAI, capturas de tela salvas em arquivos (captures/, com retencao automatica, prontas para mostrar no chat ou anexar em outras ferramentas) e capturas do replay visual no cache local da extensao (um screenshot por passo, com retencao).",
     "locations": [
-      "frames/*.jpg",
+      "frames/**/*.jpg",
       "captures/*.jpg"
     ]
   }

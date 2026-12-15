@@ -24,7 +24,7 @@ function newRunId() {
 
 /* ── Snapshots ─────────────────────────────── */
 
-function putSnapshot(snapshot) {
+function putSnapshot(snapshot: any) {
   const id = newSnapshotId()
   snapshots.set(id, { snapshot, storedAt: Date.now() })
   // Bound cache size.
@@ -35,7 +35,7 @@ function putSnapshot(snapshot) {
   return id
 }
 
-function getSnapshot(id) {
+function getSnapshot(id?: string) {
   if (!id) return null
   const entry = snapshots.get(id)
   if (!entry) return null
@@ -60,7 +60,7 @@ function latestSnapshot() {
 
 /* ── Runs ──────────────────────────────────── */
 
-function createRun(objective) {
+function createRun(objective?: string) {
   const id = newRunId()
   const run = {
     id,
@@ -79,7 +79,7 @@ function createRun(objective) {
   return run
 }
 
-function getRun(id) {
+function getRun(id?: string) {
   if (!id) return null
   return runs.get(id) || null
 }
@@ -93,7 +93,7 @@ function latestActiveRun() {
   return best
 }
 
-function listRuns(limit) {
+function listRuns(limit?: number) {
   const all = Array.from(runs.values()).sort((a, b) =>
     a.updatedAt < b.updatedAt ? 1 : -1
   )
@@ -107,7 +107,7 @@ function listRuns(limit) {
   }))
 }
 
-function appendStep(runId, step) {
+function appendStep(runId: string, step: any) {
   const run = runs.get(runId)
   if (!run) return null
   const entry: { ts: string; kind: string; label: string; detail: unknown; frame?: string; context?: string } = {
@@ -126,7 +126,7 @@ function appendStep(runId, step) {
   return run
 }
 
-function finishRun(runId, status) {
+function finishRun(runId: string, status: string) {
   const run = runs.get(runId)
   if (!run) return null
   run.status = status === 'error' ? 'error' : status === 'stopped' ? 'stopped' : 'done'
@@ -136,7 +136,7 @@ function finishRun(runId, status) {
 
 /* ── Settings (allowlist, limits, replay, safe-stop) ───── */
 
-function clampInt(value, fallback, min, max) {
+function clampInt(value: unknown, fallback: number, min: number, max: number) {
   const n = Number(value)
   if (!Number.isFinite(n)) return fallback
   return Math.min(max, Math.max(min, Math.round(n)))
@@ -149,7 +149,7 @@ function defaultSettings() {
 /* Boolean flags arrive stringified from some hosts ("True"): accept true,
    "true" (any case, trimmed) and 1, like the worker's isTrueFlag. Used
    with an explicit fallback so missing keys keep their defaults. */
-function asBool(value, fallback) {
+function asBool(value: unknown, fallback: boolean) {
   if (value === undefined) return fallback
   if (value === true) return true
   if (typeof value === 'number') return value === 1
@@ -157,7 +157,7 @@ function asBool(value, fallback) {
   return false
 }
 
-async function loadSettings(momai) {
+async function loadSettings(momai: any) {
   if (settingsCache) return settingsCache
   settingsCache = defaultSettings()
   try {
@@ -179,7 +179,7 @@ async function loadSettings(momai) {
   return settingsCache
 }
 
-async function saveSettings(momai, patch) {
+async function saveSettings(momai: any, patch: any) {
   const current = await loadSettings(momai)
   settingsCache = {
     allowedApps: Array.isArray(patch.allowedApps) ? patch.allowedApps : current.allowedApps,
@@ -198,13 +198,13 @@ async function saveSettings(momai, patch) {
   return settingsCache
 }
 
-function isAppAllowed(settings, appName) {
+function isAppAllowed(settings: { allowedApps?: unknown[] } | null | undefined, appName?: string) {
   if (!settings || !Array.isArray(settings.allowedApps) || settings.allowedApps.length === 0) return true
   const norm = String(appName || '').toLowerCase()
   return settings.allowedApps.some((a) => String(a || '').toLowerCase() === norm)
 }
 
-async function emitRunEvent(momai, eventType, data) {
+async function emitRunEvent(momai: any, eventType: string, data: any) {
   try {
     if (momai && typeof momai.sendEvent === 'function') {
       await momai.sendEvent(eventType, data)
@@ -216,7 +216,7 @@ async function emitRunEvent(momai, eventType, data) {
 
 /* ── Chat card ─────────────────────────────── */
 
-function buildRunCard(run) {
+function buildRunCard(run: any) {
   const steps = Array.isArray(run.steps) ? run.steps.slice(-6) : []
   const last = steps.length > 0 ? steps[steps.length - 1] : null
   return {
@@ -229,7 +229,7 @@ function buildRunCard(run) {
       currentStep: last ? last.label : '',
       lastAction: last ? last.label : '',
       totalSteps: run.steps.length,
-      steps: steps.map((s) => ({ ts: s.ts, kind: s.kind, label: s.label })),
+      steps: steps.map((s: any) => ({ ts: s.ts, kind: s.kind, label: s.label })),
       snapshotId: run.snapshotId,
       createdAt: run.createdAt,
       updatedAt: run.updatedAt,

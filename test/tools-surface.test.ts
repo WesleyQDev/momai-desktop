@@ -79,4 +79,44 @@ describe('exposed desktop tool surface', () => {
       .sort()
     expect(runtimeNames).toEqual(manifestNames)
   })
+
+  // Same names are not enough: the host builds the model schema and the
+  // permission verdict from the manifest declaration, so every contract
+  // field (description, parameters incl. required/enum/item types, target,
+  // clientType) must match the runtime declaration exactly. Canonical
+  // stringify ignores key order and undefined fields.
+  it('keeps every manifest tool field in deep parity with the runtime', () => {
+    const manifest = JSON.parse(readExtensionFile('manifest.json')) as {
+      tools?: Array<Record<string, unknown>>
+    }
+    const runtimeByName = new Map(
+      (runtime.tools as Array<Record<string, unknown>>).map((tool) => [String(tool.name), tool])
+    )
+    const drift: string[] = []
+    for (const manifestTool of manifest.tools || []) {
+      const name = String(manifestTool.name)
+      const runtimeTool = runtimeByName.get(name)
+      if (!runtimeTool) {
+        drift.push(`${name}: missing from runtime`)
+        continue
+      }
+      if (stableStringify(manifestTool) !== stableStringify(runtimeTool)) {
+        const fields = ['description', 'parameters', 'target', 'clientType', 'permission'].filter(
+          (key) => stableStringify(manifestTool[key]) !== stableStringify(runtimeTool[key])
+        )
+        drift.push(`${name}: differs on ${fields.join(', ') || '(other fields)'}`)
+      }
+    }
+    expect(drift).toEqual([])
+  })
 })
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null'
+  if (Array.isArray(value)) return `[${value.map((entry) => stableStringify(entry)).join(',')}]`
+  const record = value as Record<string, unknown>
+  const keys = Object.keys(record)
+    .filter((key) => record[key] !== undefined)
+    .sort()
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`).join(',')}}`
+}

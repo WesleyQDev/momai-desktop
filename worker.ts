@@ -24,8 +24,8 @@ const storageBase = wpath.join(dataDir, 'extensions', skillId || 'momai-desktop'
 const { createIpcDesktopStorage: createDesktopStorage } = require('./ipc-storage.ts')
 let storageResponseListener: ((msg: any) => void) | null = null
 const ipcBridge = createDesktopStorage({
-  send: (msg) => send(msg),
-  onResponse: (fn) => {
+  send: (msg: any) => send(msg),
+  onResponse: (fn: (msg: any) => void) => {
     storageResponseListener = fn
   },
   storageDir: storageBase
@@ -53,7 +53,7 @@ async function migrateLegacySharedJsonOnce() {
 
 const storage = ipcBridge.storage
 
-function send(msg) {
+function send(msg: any) {
   try {
     if (typeof process.send === 'function') process.send(msg)
   } catch {
@@ -62,10 +62,10 @@ function send(msg) {
 }
 
 const momai = {
-  log: (message) => send({ type: 'log', message: String(message) }),
-  sendEvent: (eventType, data) => send({ type: 'event', eventType, data }),
+  log: (message: unknown) => send({ type: 'log', message: String(message) }),
+  sendEvent: (eventType: string, data: any) => send({ type: 'event', eventType, data }),
   storage,
-  async loadAsset(relativePath) {
+  async loadAsset(relativePath: string) {
     const base = wpath.resolve(skillPath || __dirname)
     const full = wpath.resolve(base, String(relativePath || ''))
     if (!full.startsWith(base + wpath.sep) && full !== base) {
@@ -74,7 +74,7 @@ const momai = {
     const bytes = new Uint8Array(await fsPromises.readFile(full))
     return { bytes, text: new TextDecoder().decode(bytes) }
   },
-  async saveFile(relativePath, content) {
+  async saveFile(relativePath: string, content: string | Uint8Array) {
     const base = wpath.resolve(skillPath || __dirname)
     const full = wpath.resolve(base, String(relativePath || ''))
     if (!full.startsWith(base + wpath.sep) && full !== base) {
@@ -137,7 +137,7 @@ async function shutdown() {
 process.on?.('SIGTERM', () => shutdown())
 process.on?.('SIGINT', () => shutdown())
 
-process.on?.('message', async (msg) => {
+process.on?.('message', async (msg: any) => {
   if (!msg || typeof msg !== 'object') return
   if (msg.type === 'storage-response') {
     try {

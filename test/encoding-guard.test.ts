@@ -12,6 +12,7 @@ const files = [
   'uia/provider.ts',
   'SKILL.md',
   'AUTOMATION.md',
+  'manifest.json',
 ]
 
 // A past scare showed tool output mangling non-ASCII text: byte-level check

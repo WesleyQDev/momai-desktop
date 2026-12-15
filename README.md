@@ -9,8 +9,8 @@ MomAI Desktop lets your assistant open programs, folders, and files on your comp
 - Click a button or fill a field by name. For example: "click Save".
 - See every automation step in a chat card and the full timeline on the extension page.
 - Take a screenshot of the current screen, another monitor, or a window. The image becomes a file and only appears in chat when you ask for it. You can show it, keep it, or attach it to an email.
-- If more than one program has a similar name, MomAI asks which one to open.
-- Choose which apps can open, approve each click, and stop an automation at any time.
+- If more than one program has a similar name, MomAI opens the best match and only asks when it is genuinely ambiguous.
+- Choose which apps can open, require approval before MomAI takes over the screen, and stop an automation at any time.
 
 ## Examples
 

@@ -9,8 +9,8 @@ MomAI Desktop lässt den Assistenten Programme, Ordner und Dateien auf Ihrem Com
 - Eine Schaltfläche nach ihrem Namen anklicken oder ein Feld ausfüllen. Zum Beispiel: "Klicke auf Speichern".
 - Jeden Schritt einer Automatisierung in einer Chat-Karte und den vollständigen Verlauf auf der Seite der Erweiterung sehen.
 - Einen Screenshot des aktuellen Bildschirms, eines anderen Monitors oder eines Fensters machen. Das Bild wird als Datei gespeichert und erscheint nur im Chat, wenn Sie es anfordern. Sie können es zeigen, behalten oder an eine E-Mail anhängen.
-- Wenn mehrere Programme einen ähnlichen Namen haben, fragt MomAI, welches geöffnet werden soll.
-- Festlegen, welche Apps geöffnet werden dürfen, jeden Klick bestätigen und eine Automatisierung jederzeit stoppen.
+- Wenn mehrere Programme einen ähnlichen Namen haben, öffnet MomAI den besten Treffer und fragt nur bei echter Mehrdeutigkeit nach.
+- Festlegen, welche Apps geöffnet werden dürfen, eine Bestätigung verlangen, bevor MomAI die Bildschirmkontrolle übernimmt, und eine Automatisierung jederzeit stoppen.
 
 ## Beispiele
 
