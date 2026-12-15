@@ -5,9 +5,10 @@
  * row opens its own view with a back button, the section title and just its
  * fields. Composition only; state lives in hooks.
  */
-import { Fragment, useEffect, useState } from 'react'
+import { Fragment, useEffect, useRef, useState } from 'react'
 import { useExtensionVisibility } from 'momai:sdk'
 import { registerRenderer } from './registry-bridge'
+import { sanitizeInlineSvg } from './components/safeSvg'
 import DesktopRunCard from './components/DesktopRunCard'
 import ImageCard from './components/ImageCard'
 import ReplayCard from './components/ReplayCard'
@@ -44,7 +45,7 @@ function shuffledTipKeys(): string[] {
 
 /** One settings section per row; each one opens its own view. */
 const CONTROLS_SECTIONS: Array<{
-  view: Exclude<ControlsView, 'overview'>
+  view: ControlsView
   titleKey: string
   descKey: string
   openKey: string
@@ -120,69 +121,10 @@ const PAGE_CSS = `
   height: 100%;
   display: block;
 }
+/* Player/screen rules live with RunReplay (chat cards have no page CSS);
+   only the muted screen backdrop is shared with the empty states here. */
 .mdx-screen {
   background: rgb(var(--bg-input) / 0.35);
-}
-.mdx-screen-img {
-  display: block;
-  width: 100%;
-  height: auto;
-  aspect-ratio: 16 / 9;
-  max-height: 340px;
-  object-fit: contain;
-}
-.mdx-caption {
-  padding: 0.5rem 0.8rem;
-  border-top: 1px solid rgb(var(--border) / 0.4);
-}
-.mdx-transport {
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-  padding: 0.5rem 0.8rem;
-  border-top: 1px solid rgb(var(--border) / 0.5);
-}
-/* Filmstrip: thumbnails of the captured steps, current one highlighted. */
-.mdx-strip {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex: 1;
-  min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-  padding: 2px 1px;
-}
-.mdx-strip::-webkit-scrollbar {
-  height: 0;
-  display: none;
-}
-.mdx-thumb {
-  flex-shrink: 0;
-  width: 46px;
-  height: 26px;
-  padding: 0;
-  border-radius: 5px;
-  overflow: hidden;
-  border: 1px solid rgb(var(--border) / 0.6);
-  background: rgb(var(--bg-input) / 0.6);
-  opacity: 0.55;
-  cursor: pointer;
-  transition: opacity 0.15s ease, box-shadow 0.15s ease;
-}
-.mdx-thumb img {
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-.mdx-thumb:hover {
-  opacity: 0.9;
-}
-.mdx-thumb--current {
-  opacity: 1;
-  box-shadow: 0 0 0 1px rgb(var(--accent));
 }
 /* Settings views: one short row per field — label left, control right. */
 .mdx-settings {
@@ -246,7 +188,7 @@ const PAGE_CSS = `
   height: 16px;
   border-radius: 9999px;
   background: rgb(var(--text-muted));
-  box-shadow: 0 1px 2px rgb(0 0 0 / 0.25);
+  box-shadow: 0 1px 2px rgb(var(--border) / 0.6);
   transition: transform 0.15s ease, background 0.15s ease;
 }
 .mdx-switch:checked {
@@ -284,7 +226,8 @@ const PAGE_CSS = `
   box-shadow: inset 0 0 0 1px rgb(var(--accent) / 0.45);
 }
 .mdx-chip--done,
-.mdx-chip--stopped {
+.mdx-chip--stopped,
+.mdx-chip--unknown {
   color: rgb(var(--text-muted));
   background: rgb(var(--bg-input) / 0.7);
   box-shadow: inset 0 0 0 1px rgb(var(--border) / 0.4);
@@ -329,22 +272,22 @@ interface PageProps {
   manifest?: PageManifest
 }
 
-/** The sidebar icon ships as an inline SVG in the manifest; only that shape
- *  is inlined, anything else falls back to the title without artwork. */
-function inlineSvg(value: unknown): string {
-  if (typeof value !== 'string') return ''
-  const svg = value.trim()
-  return svg.toLowerCase().startsWith('<svg') ? svg : ''
-}
-
 export default function MomAIDesktopPage(props?: PageProps) {
   const isPageActive = useExtensionVisibility(props?.isActive, 'momai-desktop')
   const { t } = useI18n()
-  const { runs } = useDesktopRuns({ isActive: isPageActive })
+  const { runs, loading: runsLoading, error: runsError, refresh: refreshRuns } = useDesktopRuns({
+    isActive: isPageActive,
+  })
   const [tipOrder] = useState<string[]>(shuffledTipKeys)
   const [tipIndex, setTipIndex] = useState(0)
-  const [controlsView, setControlsView] = useState<ControlsView>('overview')
-  const icon = inlineSvg(props?.manifest?.sidebar_icon)
+  const [controlsView, setControlsView] = useState<'overview' | ControlsView>('overview')
+  const settingsHeadingRef = useRef<HTMLHeadingElement | null>(null)
+  const pageRootRef = useRef<HTMLDivElement | null>(null)
+  const openerViewRef = useRef<ControlsView | null>(null)
+  /* The sidebar icon ships as an inline SVG in the manifest; it is parsed
+     and allowlist-sanitized before inlining, anything else falls back to
+     the title without artwork. */
+  const icon = sanitizeInlineSvg(props?.manifest?.sidebar_icon)
   const name =
     typeof props?.manifest?.name === 'string' && props.manifest.name
       ? props.manifest.name
@@ -356,9 +299,35 @@ export default function MomAIDesktopPage(props?: PageProps) {
     return () => clearInterval(id)
   }, [tipOrder])
 
+  // Moving into a settings view puts focus on its heading; returning via
+  // Back puts focus back on the button that opened the section (queried
+  // after the overview remounts, since the opener node is recreated).
+  useEffect(() => {
+    if (controlsView !== 'overview') {
+      settingsHeadingRef.current?.focus()
+      return
+    }
+    const pending = openerViewRef.current
+    if (pending) {
+      openerViewRef.current = null
+      pageRootRef.current
+        ?.querySelector<HTMLButtonElement>(`button[data-controls-view="${pending}"]`)
+        ?.focus()
+    }
+  }, [controlsView])
+
+  const openSection = (view: ControlsView) => {
+    openerViewRef.current = view
+    setControlsView(view)
+  }
+
+  const closeSection = () => {
+    setControlsView('overview')
+  }
+
   // Dedicated settings view: back button, section title, just its fields.
   if (controlsView !== 'overview') {
-    const section = CONTROLS_SECTIONS.find((item) => item.view === controlsView)
+    const section = CONTROLS_SECTIONS.find((item) => item.view === controlsView) ?? CONTROLS_SECTIONS[0]
     return (
       <div className="h-full overflow-y-auto bg-bg text-text p-6 md:p-8">
         <style>{PAGE_CSS}</style>
@@ -366,8 +335,8 @@ export default function MomAIDesktopPage(props?: PageProps) {
           <div className="flex items-center justify-between gap-4 border-b border-border/40 pb-6">
             <button
               type="button"
-              onClick={() => setControlsView('overview')}
-              className="px-3 py-1.5 rounded-lg text-xs font-medium text-text bg-input hover:bg-input/80 border border-border transition-colors flex items-center gap-1.5"
+              onClick={closeSection}
+              className="px-3 py-1.5 rounded-lg text-xs font-medium text-text bg-input hover:bg-input/80 border border-border transition-colors flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
             >
               <svg
                 className="w-3.5 h-3.5"
@@ -385,10 +354,14 @@ export default function MomAIDesktopPage(props?: PageProps) {
           </div>
 
           <div>
-            <h1 className="text-xl font-bold tracking-tight text-text">
-              {section ? t(section.titleKey) : t('controls.title')}
+            <h1
+              ref={settingsHeadingRef}
+              tabIndex={-1}
+              className="text-xl font-bold tracking-tight text-text focus:outline-none"
+            >
+              {t(section.titleKey)}
             </h1>
-            {section ? <p className="text-xs text-text-muted mt-1">{t(section.descKey)}</p> : null}
+            <p className="text-xs text-text-muted mt-1">{t(section.descKey)}</p>
           </div>
 
           <DesktopControls view={controlsView} />
@@ -398,7 +371,7 @@ export default function MomAIDesktopPage(props?: PageProps) {
   }
 
   return (
-    <div className="h-full overflow-y-auto bg-bg text-text p-6 md:p-8">
+    <div ref={pageRootRef} className="h-full overflow-y-auto bg-bg text-text p-6 md:p-8">
       <style>{PAGE_CSS}</style>
       <div className="max-w-2xl mx-auto space-y-8">
         {/* Hero: identity + rotating tips (no static description). */}
@@ -424,11 +397,34 @@ export default function MomAIDesktopPage(props?: PageProps) {
           </p>
         </header>
 
+        {runsError && hasRuns ? (
+          <p className="text-xs text-error" role="alert">
+            {t('common.loadError')}
+          </p>
+        ) : null}
+
         {hasRuns ? <ReplayCard runs={runs} icon={icon} /> : null}
+
+        {!hasRuns && runsLoading ? (
+          <p className="text-sm text-text-muted" role="status">
+            {t('common.loading')}
+          </p>
+        ) : !hasRuns && runsError ? (
+          <div className="flex items-center gap-2" role="alert">
+            <p className="text-sm text-text-muted">{t('common.loadError')}</p>
+            <button
+              type="button"
+              onClick={() => void refreshRuns()}
+              className="px-2.5 py-1 rounded-lg text-[11px] font-medium border border-border/40 text-text hover:bg-input/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
+            >
+              {t('common.retry')}
+            </button>
+          </div>
+        ) : null}
 
         {hasRuns ? (
           <section>
-            <h3 className="text-sm font-semibold text-text">{t('run.history')}</h3>
+            <h2 className="text-sm font-semibold text-text">{t('run.history')}</h2>
             <div className="mt-3">
               <RunHistory runs={runs} />
             </div>
@@ -439,13 +435,14 @@ export default function MomAIDesktopPage(props?: PageProps) {
           {CONTROLS_SECTIONS.map((item) => (
             <Fragment key={item.view}>
               <div className="min-w-0">
-                <h3 className="text-sm font-semibold text-text">{t(item.titleKey)}</h3>
+                <h2 className="text-sm font-semibold text-text">{t(item.titleKey)}</h2>
                 <p className="text-xs text-text-muted mt-1">{t(item.descKey)}</p>
               </div>
               <button
                 type="button"
-                onClick={() => setControlsView(item.view)}
-                className="mdx-open px-4 py-2 rounded-lg text-xs font-semibold bg-input hover:bg-input/80 border border-border text-text transition-colors inline-flex items-center justify-center whitespace-nowrap"
+                data-controls-view={item.view}
+                onClick={() => openSection(item.view)}
+                className="mdx-open px-4 py-2 rounded-lg text-xs font-semibold bg-input hover:bg-input/80 border border-border text-text transition-colors inline-flex items-center justify-center whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
               >
                 {t(item.openKey)}
               </button>
