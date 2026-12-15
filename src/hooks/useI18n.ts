@@ -7,7 +7,7 @@ import { getSDK } from 'momai:sdk'
 
 const DEFAULT_LOCALE = 'en-US'
 
-const STRINGS: Record<string, Record<string, string>> = {
+export const STRINGS = {
   'pt-BR': {
     'tips.1': 'Dica: peça em linguagem natural — "abre o Bloco de Notas e escreve minha lista".',
     'tips.2': 'Dica: restrinja o que pode ser automatizado em Programas permitidos.',
@@ -17,7 +17,6 @@ const STRINGS: Record<string, Record<string, string>> = {
     'tips.6': 'Os limites de passos e tempo evitam que uma automação fique presa.',
     'tips.7': 'Telas opacas, como canvas e jogos, não expõem botões — a MomAI avisa quando não dá para clicar.',
     'tips.8': 'Toda execução fica no Histórico com os passos, prontos para revisar.',
-    'run.live': 'Sessão ao vivo',
     'run.history': 'Histórico',
     'history.filter.all': 'Todas',
     'history.filter.active': 'Ativas',
@@ -27,17 +26,12 @@ const STRINGS: Record<string, Record<string, string>> = {
     'run.noRuns': 'Nenhuma execução ainda. Peça no chat para automatizar algo no computador.',
     'run.noSteps': 'Nenhum passo registrado',
     'run.steps': 'passos',
-    'run.viewSteps': 'Ver passo a passo',
     'run.stop': 'Parar',
     'run.stopping': 'Parando...',
     'run.stopped': 'Parada',
     'run.active': 'Em execução',
     'run.done': 'Concluída',
     'run.error': 'Com erro',
-    'run.status': 'Status',
-    'run.objective': 'Objetivo',
-    'run.timeline': 'Passos',
-    'controls.title': 'Controles',
     'controls.back': 'Voltar',
     'controls.limits.open': 'Abrir Limites...',
     'controls.apps.open': 'Abrir Programas permitidos...',
@@ -59,13 +53,27 @@ const STRINGS: Record<string, Record<string, string>> = {
     'controls.save': 'Salvar',
     'controls.saved': 'Salvo',
     'card.openPage': 'Ver passo a passo',
-    'card.openReplay': 'Ver replay',
     'card.opaqueHint': 'A última tela não expôs botões nem campos (canvas ou app sem acessibilidade).',
     'replay.title': 'Replay',
     'replay.empty': 'Sem screenshots neste run. Ligue "Gravar replay visual" nos controles.',
     'replay.play': 'Reproduzir',
     'replay.pause': 'Pausar',
     'replay.truncated': 'replay parcial: nem todos os passos couberam nas imagens',
+    'common.loading': 'Carregando…',
+    'common.loadError': 'Não foi possível carregar. Tente de novo.',
+    'common.retry': 'Tentar de novo',
+    'run.step': 'passo',
+    'run.pending': 'Pendente',
+    'run.statusUnknown': 'Status desconhecido',
+    'run.stepsTruncated': 'Mostrando os últimos {shown} de {total} passos',
+    'history.filter.stopped': 'Paradas',
+    'replay.previous': 'Passo anterior',
+    'replay.next': 'Próximo passo',
+    'replay.frame': 'Screenshot do passo',
+    'image.label': 'Imagem',
+    'image.close': 'Fechar',
+    'image.open': 'Ampliar imagem',
+    'controls.saveError': 'Não foi possível salvar. Tente de novo.',
   },
   'en-US': {
     'tips.1': 'Tip: ask in plain language — "open Notepad and write my list".',
@@ -76,7 +84,6 @@ const STRINGS: Record<string, Record<string, string>> = {
     'tips.6': 'Step and time limits keep an automation from getting stuck.',
     'tips.7': 'Opaque screens such as canvas and games expose no buttons — MomAI tells you when it cannot click.',
     'tips.8': 'Every run is kept in History with its steps, ready to review.',
-    'run.live': 'Live session',
     'run.history': 'History',
     'history.filter.all': 'All',
     'history.filter.active': 'Active',
@@ -86,17 +93,12 @@ const STRINGS: Record<string, Record<string, string>> = {
     'run.noRuns': 'No runs yet. Ask in chat to automate something on the computer.',
     'run.noSteps': 'No steps recorded',
     'run.steps': 'steps',
-    'run.viewSteps': 'View step by step',
     'run.stop': 'Stop',
     'run.stopping': 'Stopping...',
     'run.stopped': 'Stopped',
     'run.active': 'Running',
     'run.done': 'Done',
     'run.error': 'Error',
-    'run.status': 'Status',
-    'run.objective': 'Goal',
-    'run.timeline': 'Steps',
-    'controls.title': 'Controls',
     'controls.back': 'Back',
     'controls.limits.open': 'Open Limits...',
     'controls.apps.open': 'Open Allowed programs...',
@@ -118,13 +120,27 @@ const STRINGS: Record<string, Record<string, string>> = {
     'controls.save': 'Save',
     'controls.saved': 'Saved',
     'card.openPage': 'View step by step',
-    'card.openReplay': 'View replay',
     'card.opaqueHint': 'The last screen exposed no buttons or fields (canvas or app without accessibility).',
     'replay.title': 'Replay',
     'replay.empty': 'No screenshots in this run. Turn on "Record visual replay" in controls.',
     'replay.play': 'Play',
     'replay.pause': 'Pause',
     'replay.truncated': 'partial replay: not every step fit in the images',
+    'common.loading': 'Loading…',
+    'common.loadError': 'Could not load. Try again.',
+    'common.retry': 'Retry',
+    'run.step': 'step',
+    'run.pending': 'Pending',
+    'run.statusUnknown': 'Unknown status',
+    'run.stepsTruncated': 'Showing last {shown} of {total} steps',
+    'history.filter.stopped': 'Stopped',
+    'replay.previous': 'Previous step',
+    'replay.next': 'Next step',
+    'replay.frame': 'Step screenshot',
+    'image.label': 'Image',
+    'image.close': 'Close',
+    'image.open': 'View full size',
+    'controls.saveError': 'Could not save. Try again.',
   },
   es: {
     'tips.1': 'Consejo: pídelo en lenguaje natural — "abre el Bloc de notas y escribe mi lista".',
@@ -135,7 +151,6 @@ const STRINGS: Record<string, Record<string, string>> = {
     'tips.6': 'Los límites de pasos y tiempo evitan que una automatización se quede atascada.',
     'tips.7': 'Las pantallas opacas, como canvas y juegos, no exponen botones: MomAI avisa cuando no puede hacer clic.',
     'tips.8': 'Cada ejecución queda en el Historial con sus pasos, lista para revisar.',
-    'run.live': 'Sesión en vivo',
     'run.history': 'Historial',
     'history.filter.all': 'Todas',
     'history.filter.active': 'Activas',
@@ -145,17 +160,12 @@ const STRINGS: Record<string, Record<string, string>> = {
     'run.noRuns': 'Aún no hay ejecuciones. Pídele al chat que automatice algo en la computadora.',
     'run.noSteps': 'Ningún paso registrado',
     'run.steps': 'pasos',
-    'run.viewSteps': 'Ver paso a paso',
     'run.stop': 'Detener',
     'run.stopping': 'Deteniendo...',
     'run.stopped': 'Detenida',
     'run.active': 'En ejecución',
     'run.done': 'Completada',
     'run.error': 'Con error',
-    'run.status': 'Estado',
-    'run.objective': 'Objetivo',
-    'run.timeline': 'Pasos',
-    'controls.title': 'Controles',
     'controls.back': 'Volver',
     'controls.limits.open': 'Abrir Límites...',
     'controls.apps.open': 'Abrir Programas permitidos...',
@@ -177,13 +187,27 @@ const STRINGS: Record<string, Record<string, string>> = {
     'controls.save': 'Guardar',
     'controls.saved': 'Guardado',
     'card.openPage': 'Ver paso a paso',
-    'card.openReplay': 'Ver replay',
     'card.opaqueHint': 'La última pantalla no expuso botones ni campos (canvas o app sin accesibilidad).',
     'replay.title': 'Replay',
     'replay.empty': 'Sin capturas en esta ejecución. Activa "Grabar replay visual" en los controles.',
     'replay.play': 'Reproducir',
     'replay.pause': 'Pausar',
     'replay.truncated': 'replay parcial: no todos los pasos caben en las imágenes',
+    'common.loading': 'Cargando…',
+    'common.loadError': 'No se pudo cargar. Inténtalo de nuevo.',
+    'common.retry': 'Reintentar',
+    'run.step': 'paso',
+    'run.pending': 'Pendiente',
+    'run.statusUnknown': 'Estado desconocido',
+    'run.stepsTruncated': 'Mostrando los últimos {shown} de {total} pasos',
+    'history.filter.stopped': 'Detenidas',
+    'replay.previous': 'Paso anterior',
+    'replay.next': 'Paso siguiente',
+    'replay.frame': 'Captura del paso',
+    'image.label': 'Imagen',
+    'image.close': 'Cerrar',
+    'image.open': 'Ver en tamaño completo',
+    'controls.saveError': 'No se pudo guardar. Inténtalo de nuevo.',
   },
   fr: {
     'tips.1': 'Astuce : demandez en langage naturel — « ouvrez le Bloc-notes et écrivez ma liste ».',
@@ -194,7 +218,6 @@ const STRINGS: Record<string, Record<string, string>> = {
     'tips.6': "Les limites d'étapes et de durée évitent qu'une automatisation reste bloquée.",
     'tips.7': "Les écrans opaques, comme canvas et les jeux, n'exposent aucun bouton — MomAI vous prévient quand elle ne peut pas cliquer.",
     'tips.8': "Chaque exécution reste dans l'historique avec ses étapes, prête à consulter.",
-    'run.live': 'Session en direct',
     'run.history': 'Historique',
     'history.filter.all': 'Toutes',
     'history.filter.active': 'Actives',
@@ -204,17 +227,12 @@ const STRINGS: Record<string, Record<string, string>> = {
     'run.noRuns': "Aucune exécution pour l'instant. Demandez au chat d'automatiser quelque chose sur l'ordinateur.",
     'run.noSteps': 'Aucune étape enregistrée',
     'run.steps': 'étapes',
-    'run.viewSteps': 'Voir étape par étape',
     'run.stop': 'Arrêter',
     'run.stopping': 'Arrêt...',
     'run.stopped': 'Arrêtée',
     'run.active': 'En cours',
     'run.done': 'Terminée',
     'run.error': 'En erreur',
-    'run.status': 'Statut',
-    'run.objective': 'Objectif',
-    'run.timeline': 'Étapes',
-    'controls.title': 'Contrôles',
     'controls.back': 'Retour',
     'controls.limits.open': 'Ouvrir les Limites...',
     'controls.apps.open': 'Ouvrir les Programmes autorisés...',
@@ -236,13 +254,27 @@ const STRINGS: Record<string, Record<string, string>> = {
     'controls.save': 'Enregistrer',
     'controls.saved': 'Enregistré',
     'card.openPage': 'Voir étape par étape',
-    'card.openReplay': 'Voir le replay',
     'card.opaqueHint': "Le dernier écran n'a exposé aucun bouton ni champ (canvas ou app sans accessibilité).",
     'replay.title': 'Replay',
     'replay.empty': "Aucune capture dans cette exécution. Activez « Enregistrer le replay visuel » dans les contrôles.",
     'replay.play': 'Lire',
     'replay.pause': 'Pause',
     'replay.truncated': 'replay partiel : toutes les étapes ne tiennent pas dans les images',
+    'common.loading': 'Chargement…',
+    'common.loadError': 'Impossible de charger. Réessayez.',
+    'common.retry': 'Réessayer',
+    'run.step': 'étape',
+    'run.pending': 'En attente',
+    'run.statusUnknown': 'Statut inconnu',
+    'run.stepsTruncated': 'Affichage des {shown} dernières étapes sur {total}',
+    'history.filter.stopped': 'Arrêtées',
+    'replay.previous': 'Étape précédente',
+    'replay.next': 'Étape suivante',
+    'replay.frame': "Capture d'écran de l'étape",
+    'image.label': 'Image',
+    'image.close': 'Fermer',
+    'image.open': 'Voir en plein écran',
+    'controls.saveError': "Impossible d'enregistrer. Réessayez.",
   },
   de: {
     'tips.1': 'Tipp: in natürlicher Sprache fragen — „Öffne Notepad und schreibe meine Liste".',
@@ -253,7 +285,6 @@ const STRINGS: Record<string, Record<string, string>> = {
     'tips.6': 'Schritt- und Zeitlimits verhindern, dass eine Automatisierung hängen bleibt.',
     'tips.7': 'Opake Bildschirme wie Canvas und Spiele zeigen keine Schaltflächen — MomAI sagt Bescheid, wenn sie nicht klicken kann.',
     'tips.8': 'Jede Ausführung bleibt mit ihren Schritten im Verlauf, bereit zum Nachsehen.',
-    'run.live': 'Live-Sitzung',
     'run.history': 'Verlauf',
     'history.filter.all': 'Alle',
     'history.filter.active': 'Aktiv',
@@ -263,17 +294,12 @@ const STRINGS: Record<string, Record<string, string>> = {
     'run.noRuns': 'Noch keine Ausführungen. Bitte den Chat, etwas am Computer zu automatisieren.',
     'run.noSteps': 'Keine Schritte aufgezeichnet',
     'run.steps': 'Schritte',
-    'run.viewSteps': 'Schritt für Schritt ansehen',
     'run.stop': 'Stoppen',
     'run.stopping': 'Wird gestoppt...',
     'run.stopped': 'Gestoppt',
     'run.active': 'Läuft',
     'run.done': 'Abgeschlossen',
     'run.error': 'Fehler',
-    'run.status': 'Status',
-    'run.objective': 'Ziel',
-    'run.timeline': 'Schritte',
-    'controls.title': 'Steuerung',
     'controls.back': 'Zurück',
     'controls.limits.open': 'Limits Öffnen...',
     'controls.apps.open': 'Erlaubte Programme Öffnen...',
@@ -295,13 +321,27 @@ const STRINGS: Record<string, Record<string, string>> = {
     'controls.save': 'Speichern',
     'controls.saved': 'Gespeichert',
     'card.openPage': 'Schritt für Schritt ansehen',
-    'card.openReplay': 'Replay ansehen',
     'card.opaqueHint': 'Der letzte Bildschirm zeigte keine Schaltflächen oder Felder (Canvas oder App ohne Barrierefreiheit).',
     'replay.title': 'Replay',
     'replay.empty': 'Keine Screenshots in dieser Ausführung. „Visuelles Replay aufzeichnen" in den Steuerelementen aktivieren.',
     'replay.play': 'Abspielen',
     'replay.pause': 'Pausieren',
     'replay.truncated': 'Teil-Replay: nicht alle Schritte passen in die Bilder',
+    'common.loading': 'Wird geladen…',
+    'common.loadError': 'Laden nicht möglich. Erneut versuchen.',
+    'common.retry': 'Erneut versuchen',
+    'run.step': 'Schritt',
+    'run.pending': 'Ausstehend',
+    'run.statusUnknown': 'Unbekannter Status',
+    'run.stepsTruncated': 'Letzte {shown} von {total} Schritten werden angezeigt',
+    'history.filter.stopped': 'Gestoppt',
+    'replay.previous': 'Vorheriger Schritt',
+    'replay.next': 'Nächster Schritt',
+    'replay.frame': 'Screenshot des Schritts',
+    'image.label': 'Bild',
+    'image.close': 'Schließen',
+    'image.open': 'In voller Größe anzeigen',
+    'controls.saveError': 'Speichern nicht möglich. Erneut versuchen.',
   },
   it: {
     'tips.1': 'Suggerimento: chiedi in linguaggio naturale — "apri il Blocco note e scrivi la mia lista".',
@@ -312,7 +352,6 @@ const STRINGS: Record<string, Record<string, string>> = {
     'tips.6': "I limiti di passaggi e tempo evitano che un'automazione resti bloccata.",
     'tips.7': 'Le schermate opache, come canvas e giochi, non espongono pulsanti — MomAI avvisa quando non può cliccare.',
     'tips.8': 'Ogni esecuzione resta in Cronologia con i suoi passaggi, pronta da rivedere.',
-    'run.live': 'Sessione live',
     'run.history': 'Cronologia',
     'history.filter.all': 'Tutte',
     'history.filter.active': 'Attive',
@@ -322,17 +361,12 @@ const STRINGS: Record<string, Record<string, string>> = {
     'run.noRuns': 'Nessuna esecuzione ancora. Chiedi in chat di automatizzare qualcosa sul computer.',
     'run.noSteps': 'Nessun passaggio registrato',
     'run.steps': 'passaggi',
-    'run.viewSteps': 'Vedi passo passo',
     'run.stop': 'Ferma',
     'run.stopping': 'Arresto...',
     'run.stopped': 'Fermata',
     'run.active': 'In esecuzione',
     'run.done': 'Completata',
     'run.error': 'Con errore',
-    'run.status': 'Stato',
-    'run.objective': 'Obiettivo',
-    'run.timeline': 'Passaggi',
-    'controls.title': 'Controlli',
     'controls.back': 'Indietro',
     'controls.limits.open': 'Apri Limiti...',
     'controls.apps.open': 'Apri Programmi consentiti...',
@@ -354,15 +388,40 @@ const STRINGS: Record<string, Record<string, string>> = {
     'controls.save': 'Salva',
     'controls.saved': 'Salvato',
     'card.openPage': 'Vedi passo passo',
-    'card.openReplay': 'Vedi replay',
     'card.opaqueHint': "L'ultima schermata non ha esposto pulsanti né campi (canvas o app senza accessibilità).",
     'replay.title': 'Replay',
     'replay.empty': 'Nessuno screenshot in questa esecuzione. Attiva "Registra replay visivo" nei controlli.',
     'replay.play': 'Riproduci',
     'replay.pause': 'Pausa',
     'replay.truncated': 'replay parziale: non tutti i passaggi rientrano nelle immagini',
+    'common.loading': 'Caricamento…',
+    'common.loadError': 'Impossibile caricare. Riprova.',
+    'common.retry': 'Riprova',
+    'run.step': 'passaggio',
+    'run.pending': 'In sospeso',
+    'run.statusUnknown': 'Stato sconosciuto',
+    'run.stepsTruncated': 'Vengono mostrati gli ultimi {shown} di {total} passaggi',
+    'history.filter.stopped': 'Fermate',
+    'replay.previous': 'Passaggio precedente',
+    'replay.next': 'Passaggio successivo',
+    'replay.frame': 'Screenshot del passaggio',
+    'image.label': 'Immagine',
+    'image.close': 'Chiudi',
+    'image.open': 'Visualizza a schermo intero',
+    'controls.saveError': 'Impossibile salvare. Riprova.',
   },
 }
+
+export type LocaleId = keyof typeof STRINGS
+export type StringKey = keyof (typeof STRINGS)['en-US']
+export const SUPPORTED_LOCALES = Object.keys(STRINGS) as LocaleId[]
+
+/* Compile-time completeness: every locale must carry every en-US key.
+   (Excess keys are allowed by this check, missing keys are not; the parity
+   test guards the exact key sets.) */
+type _CompletenessCheck = { [L in LocaleId]: Record<StringKey, string> }
+const _stringsCompleteness: _CompletenessCheck = STRINGS
+void _stringsCompleteness
 
 /* Locale ids that map 1:1; pt/en collapse to their regional variants and
    unknown languages fall back to English instead of Portuguese. */
@@ -397,6 +456,34 @@ function detectLocale(): string {
   return DEFAULT_LOCALE
 }
 
+export type TranslateParams = Record<string, string | number>
+export type TranslateFn = (key: string, params?: TranslateParams) => string
+
+/** Replaces `{name}` placeholders with the given params (missing ones stay). */
+export function interpolate(template: string, params?: TranslateParams): string {
+  if (!params) return template
+  return template.replace(/\{(\w+)\}/g, (match, name: string) =>
+    params[name] !== undefined ? String(params[name]) : match
+  )
+}
+
+/**
+ * Pure translation lookup with fallback locale -> en-US -> pt-BR -> key.
+ * Returning the raw key is the last resort for unknown keys only; the
+ * completeness check above ensures every shipped key resolves.
+ */
+export function translate(locale: string, key: string, params?: TranslateParams): string {
+  const table = STRINGS as Record<string, Record<string, string>>
+  const template =
+    table[locale]?.[key] || table[DEFAULT_LOCALE]?.[key] || table['pt-BR']?.[key] || key
+  return interpolate(template, params)
+}
+
+/** Localized step count with singular/plural handling ("1 step" / "2 steps"). */
+export function stepsLabel(count: number, t: TranslateFn): string {
+  return count === 1 ? `${count} ${t('run.step')}` : `${count} ${t('run.steps')}`
+}
+
 export function useI18n() {
   const [locale, setLocale] = useState(detectLocale)
   useEffect(() => {
@@ -408,12 +495,8 @@ export function useI18n() {
       return undefined
     }
   }, [])
-  const t = useCallback(
-    (key: string) =>
-      STRINGS[locale]?.[key]
-      || STRINGS[DEFAULT_LOCALE][key]
-      || STRINGS['pt-BR'][key]
-      || key,
+  const t = useCallback<TranslateFn>(
+    (key, params) => translate(locale, key, params),
     [locale]
   )
   return { t, locale }

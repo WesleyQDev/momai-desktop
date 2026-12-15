@@ -13,5 +13,6 @@
     "esModuleInterop": true,
     "skipLibCheck": true
   },
-  "include": ["runtime.ts", "worker.ts", "runtime-shim.d.ts", "uia/**/*.ts", "desktop/**/*.ts", "test/**/*.ts"]
+  "include": ["runtime.ts", "worker.ts", "runtime-shim.d.ts", "uia/**/*.ts", "desktop/**/*.ts", "test/**/*.ts"],
+  "exclude": ["test/ui-*.ts", "test/ui-*.tsx", "test/momai-sdk-stub.ts", "node_modules"]
 }

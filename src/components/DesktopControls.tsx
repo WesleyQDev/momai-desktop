@@ -2,15 +2,19 @@
  * Fields of one settings section. The page owns the section list and the
  * view chrome (back button, title), so the component renders only the fields
  * of the requested view plus the save action.
+ *
+ * Load/save failures surface as inline alerts instead of being swallowed.
+ * (Settings loading gating, field validation and range policy belong to
+ * the settings work package; this component only displays errors.)
  */
 import { useEffect, useState } from 'react'
 import { readSettings, writeSettings } from '../services/desktop-api'
 import { useI18n } from '../hooks/useI18n'
 
-export type ControlsView = 'overview' | 'limits' | 'apps' | 'safety'
+export type ControlsView = 'limits' | 'apps' | 'safety'
 
 const FIELD_BASE =
-  'px-3 py-2 rounded-lg bg-input border border-border text-xs font-mono text-text placeholder:text-text-muted focus:outline-none focus:border-accent/40'
+  'px-3 py-2 rounded-lg bg-input border border-border text-xs font-mono text-text placeholder:text-text-muted focus:outline-none focus:border-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70'
 const TEXT_FIELD = `w-full ${FIELD_BASE}`
 const NUM_FIELD = `mdx-input-num ${FIELD_BASE}`
 
@@ -23,19 +27,23 @@ export default function DesktopControls({ view }: { view: ControlsView }) {
   const [maxMinutes, setMaxMinutes] = useState('10')
   const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState(false)
+  const [saveError, setSaveError] = useState(false)
+  const [loadError, setLoadError] = useState(false)
 
   useEffect(() => {
     let cancelled = false
     readSettings()
       .then((settings) => {
-        if (cancelled || !settings) return
+        if (cancelled) return
         setAllowlist((settings.allowedApps || []).join(', '))
         setVisuals(settings.recordVisuals !== false)
         setSafeStop(settings.safeStop !== false)
         setMaxSteps(String(settings.maxSteps || 50))
         setMaxMinutes(String(settings.maxRunMinutes ?? 10))
       })
-      .catch(() => {})
+      .catch(() => {
+        if (!cancelled) setLoadError(true)
+      })
     return () => {
       cancelled = true
     }
@@ -44,6 +52,7 @@ export default function DesktopControls({ view }: { view: ControlsView }) {
   const handleSave = async () => {
     setSaving(true)
     setSaved(false)
+    setSaveError(false)
     try {
       const allowedApps = allowlist
         .split(',')
@@ -56,17 +65,15 @@ export default function DesktopControls({ view }: { view: ControlsView }) {
         maxSteps: Number(maxSteps) || 50,
         maxRunMinutes: maxMinutes === '' ? 0 : Number(maxMinutes) || 0,
       })
-      if (next) {
-        setAllowlist((next.allowedApps || []).join(', '))
-        setVisuals(next.recordVisuals !== false)
-        setSafeStop(next.safeStop !== false)
-        setMaxSteps(String(next.maxSteps || 50))
-        setMaxMinutes(String(next.maxRunMinutes ?? 10))
-        setSaved(true)
-        setTimeout(() => setSaved(false), 2000)
-      }
+      setAllowlist((next.allowedApps || []).join(', '))
+      setVisuals(next.recordVisuals !== false)
+      setSafeStop(next.safeStop !== false)
+      setMaxSteps(String(next.maxSteps || 50))
+      setMaxMinutes(String(next.maxRunMinutes ?? 10))
+      setSaved(true)
+      setTimeout(() => setSaved(false), 2000)
     } catch {
-      /* keep form state */
+      setSaveError(true)
     } finally {
       setSaving(false)
     }
@@ -74,6 +81,11 @@ export default function DesktopControls({ view }: { view: ControlsView }) {
 
   return (
     <div className="mdx-settings">
+      {loadError ? (
+        <p className="text-xs text-error" role="alert">
+          {t('common.loadError')}
+        </p>
+      ) : null}
       {view === 'limits' ? (
         <>
           <label className="mdx-row">
@@ -147,13 +159,19 @@ export default function DesktopControls({ view }: { view: ControlsView }) {
         </>
       ) : null}
 
+      {saveError ? (
+        <p className="text-xs text-error" role="alert">
+          {t('controls.saveError')}
+        </p>
+      ) : null}
+
       <div className="mdx-actions">
         {saved ? <span className="text-xs text-text-muted">{t('controls.saved')}</span> : null}
         <button
           type="button"
           disabled={saving}
           onClick={handleSave}
-          className="px-4 py-2 rounded-lg text-xs font-semibold bg-input hover:bg-input/80 border border-border text-text disabled:opacity-40 transition-colors shrink-0"
+          className="px-4 py-2 rounded-lg text-xs font-semibold bg-input hover:bg-input/80 border border-border text-text disabled:opacity-40 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
         >
           {t('controls.save')}
         </button>
