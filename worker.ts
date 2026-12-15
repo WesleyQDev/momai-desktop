@@ -1,6 +1,6 @@
 const wpath = require('node:path')
-const fsPromises = require('node:fs/promises')
 const fsSync = require('node:fs')
+const { loadConfinedAssetFile: readConfinedAsset, saveConfinedFile: writeConfinedFile } = require('./desktop/worker-files.ts')
 
 /* ──────────────────────────────────────────────
    Persistent worker entry for MomAI Desktop.
@@ -66,30 +66,10 @@ const momai = {
   sendEvent: (eventType, data) => send({ type: 'event', eventType, data }),
   storage,
   async loadAsset(relativePath) {
-    const base = wpath.resolve(skillPath || __dirname)
-    const full = wpath.resolve(base, String(relativePath || ''))
-    if (!full.startsWith(base + wpath.sep) && full !== base) {
-      throw new Error('loadAsset: path escapes extension directory')
-    }
-    const bytes = new Uint8Array(await fsPromises.readFile(full))
-    return { bytes, text: new TextDecoder().decode(bytes) }
+    return readConfinedAsset(skillPath || __dirname, relativePath)
   },
   async saveFile(relativePath, content) {
-    const base = wpath.resolve(skillPath || __dirname)
-    const full = wpath.resolve(base, String(relativePath || ''))
-    if (!full.startsWith(base + wpath.sep) && full !== base) {
-      throw new Error('saveFile: path escapes extension directory')
-    }
-    let buffer
-    if (typeof content === 'string') buffer = Buffer.from(content, 'utf-8')
-    else if (content instanceof Uint8Array) buffer = Buffer.from(content)
-    else throw new Error('saveFile: content must be a string or Uint8Array')
-    if (buffer.length > 5 * 1024 * 1024) {
-      throw new Error('saveFile: file exceeds 5MB limit')
-    }
-    await fsPromises.mkdir(wpath.dirname(full), { recursive: true })
-    await fsPromises.writeFile(full, buffer)
-    return { ok: true, path: relativePath }
+    return writeConfinedFile(skillPath || __dirname, relativePath, content)
   },
 }
 

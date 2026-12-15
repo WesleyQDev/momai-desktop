@@ -1,15 +1,22 @@
 import { describe, it, expect } from 'vitest'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+const scriptDir = join(root, 'uia', 'scripts')
 const files = [
   'runtime.ts',
   'worker.ts',
+  'ipc-storage.ts',
   'desktop/runs.ts',
+  'desktop/worker-files.ts',
   'uia/nodes.ts',
   'uia/provider.ts',
+  ...readdirSync(scriptDir)
+    .filter((name) => name.toLowerCase().endsWith('.ps1'))
+    .sort()
+    .map((name) => `uia/scripts/${name}`),
   'SKILL.md',
   'AUTOMATION.md',
 ]

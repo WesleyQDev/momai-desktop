@@ -4,35 +4,26 @@
   the default when the user asks for "a print da tela" on a multi-monitor
   setup: the screen in use, not necessarily the first one.
   The center point identifies the display in the Node side.
-  Output: single compressed JSON line { ok, left, top, right, bottom, centerX, centerY, error? }
+  Output: single compressed JSON line { ok, left, top, right, bottom, centerX, centerY, errorCode?, error? }
 #>
 param()
 
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
-Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-public static class MomaiForegroundDisplay {
-  [StructLayout(LayoutKind.Sequential)]
-  public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
-  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-}
-'@
+. (Join-Path $PSScriptRoot 'uia-common.ps1')
+Import-MomaiUiaNative
 
 # Physical pixels, like the capture scripts, so the rect matches the display list.
-try { [void][MomaiForegroundDisplay]::SetProcessDPIAware() } catch {}
+try { [void][Win32Input]::SetProcessDPIAware() } catch {}
 
 $result = @{ ok = $false }
 try {
-  $handle = [MomaiForegroundDisplay]::GetForegroundWindow()
-  if ($handle -eq [IntPtr]::Zero) { throw 'no foreground window' }
-  $rect = New-Object MomaiForegroundDisplay+RECT
-  if (-not [MomaiForegroundDisplay]::GetWindowRect($handle, [ref]$rect)) { throw 'GetWindowRect failed' }
-  if ($rect.Right -le $rect.Left -or $rect.Bottom -le $rect.Top) { throw 'foreground window has no size' }
+  $handle = [Win32Input]::GetForegroundWindow()
+  if ($handle -eq [IntPtr]::Zero) { throw 'no_foreground: no foreground window' }
+  $rect = New-Object Win32Input+RECT
+  if (-not [Win32Input]::GetWindowRect($handle, [ref]$rect)) { throw 'window_gone: GetWindowRect failed' }
+  if ($rect.Right -le $rect.Left -or $rect.Bottom -le $rect.Top) { throw 'window_gone: foreground window has no size' }
   $result = @{
     ok = $true
     left = $rect.Left
@@ -43,7 +34,9 @@ try {
     centerY = [int](($rect.Top + $rect.Bottom) / 2)
   }
 } catch {
-  $result = @{ ok = $false; error = [string]$_.Exception.Message }
+  $rawMessage = [string]$_.Exception.Message
+  $err = Get-UiaErrorCode $rawMessage
+  $result = @{ ok = $false; errorCode = [string]$err.code; error = $rawMessage }
 }
 
 ($result | ConvertTo-Json -Compress)

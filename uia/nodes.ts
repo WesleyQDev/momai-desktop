@@ -27,6 +27,40 @@ const INTERACTIVE_CONTROLS = new Set([
 
 const MAX_NODES_DEFAULT = 120
 const MAX_DEPTH_DEFAULT = 8
+const MAX_NODES_LIMIT = 1000
+const MAX_DEPTH_LIMIT = 16
+const MAX_NAME_LENGTH = 200
+const MAX_AUTOMATION_ID_LENGTH = 120
+
+function clampUiaInt(value, fallback, min, max) {
+  if (value === undefined || value === null || value === '') return fallback
+  const n = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(n)) return fallback
+  const i = Math.trunc(n)
+  if (i < min) return min
+  if (i > max) return max
+  return i
+}
+
+function sanitizeUiaNodeText(value, maxLength) {
+  const source = String(value === undefined || value === null ? '' : value)
+  if (!source) return ''
+  const limit = maxLength && maxLength > 0 ? maxLength : MAX_NAME_LENGTH
+  let out = ''
+  for (const ch of source) {
+    const code = ch.codePointAt(0) || 0
+    if (ch === '\r' || ch === '\n' || ch === '\t') {
+      out += ' '
+    } else if (code < 32 || code === 127 || (code >= 0x80 && code <= 0x9f)) {
+      // Drop control characters that could break snapshot lines.
+      continue
+    } else {
+      out += ch
+    }
+    if (out.length >= limit) break
+  }
+  return out.slice(0, limit)
+}
 
 function normalizeText(str) {
   return String(str || '')
@@ -208,8 +242,8 @@ function scoreNode(node, queryNorm) {
  * snapshot stays small enough for a text-only model prompt.
  */
 function assignRefs(rawNodes, opts) {
-  const maxNodes = opts && opts.maxNodes ? opts.maxNodes : MAX_NODES_DEFAULT
-  const maxDepth = opts && opts.maxDepth ? opts.maxDepth : MAX_DEPTH_DEFAULT
+  const maxNodes = clampUiaInt(opts && opts.maxNodes, MAX_NODES_DEFAULT, 1, MAX_NODES_LIMIT)
+  const maxDepth = clampUiaInt(opts && opts.maxDepth, MAX_DEPTH_DEFAULT, 0, MAX_DEPTH_LIMIT)
   const list = Array.isArray(rawNodes) ? rawNodes : []
   const useful: any[] = []
   const seen = new Set()
@@ -218,7 +252,8 @@ function assignRefs(rawNodes, opts) {
     // Collapse exact duplicates (same role, name and rectangle) that some
     // frameworks expose once per visual layer.
     const rect = raw.rect
-    const digest = `${controlKey(raw)}|${String(raw.name || '')}|${rect.x},${rect.y},${rect.w},${rect.h}`
+    const rawName = sanitizeUiaNodeText(raw.name, MAX_NAME_LENGTH)
+    const digest = `${controlKey(raw)}|${rawName}|${rect.x},${rect.y},${rect.w},${rect.h}`
     if (seen.has(digest)) continue
     seen.add(digest)
     useful.push(raw)
@@ -239,9 +274,9 @@ function assignRefs(rawNodes, opts) {
   const truncated = useful.length > maxNodes
   const nodes = useful.slice(0, maxNodes).map((raw, idx) => ({
     ref: idx + 1,
-    control: String(raw.control || ''),
-    name: String(raw.name || ''),
-    automationId: String(raw.automationId || ''),
+    control: sanitizeUiaNodeText(raw.control, 60),
+    name: sanitizeUiaNodeText(raw.name, MAX_NAME_LENGTH),
+    automationId: sanitizeUiaNodeText(raw.automationId, MAX_AUTOMATION_ID_LENGTH),
     rect: {
       x: Math.round(raw.rect.x),
       y: Math.round(raw.rect.y),
@@ -250,7 +285,18 @@ function assignRefs(rawNodes, opts) {
     },
     enabled: raw.enabled !== false,
     depth: typeof raw.depth === 'number' ? raw.depth : 0,
-    path: Array.isArray(raw.path) ? raw.path : [],
+    path: Array.isArray(raw.path)
+      ? raw.path.map((seg) => {
+        const s = seg && typeof seg === 'object' ? seg : {}
+        const out: any = {
+          control: sanitizeUiaNodeText(s.control, 60),
+          name: sanitizeUiaNodeText(s.name, MAX_NAME_LENGTH),
+          automationId: sanitizeUiaNodeText(s.automationId, MAX_AUTOMATION_ID_LENGTH),
+          index: typeof s.index === 'number' ? s.index : 0,
+        }
+        return out
+      })
+      : [],
     patterns: raw.patterns && typeof raw.patterns === 'object' ? raw.patterns : {},
   }))
   return { nodes, truncated, totalSeen: list.length }
@@ -263,13 +309,22 @@ function findNodes(nodes, query, role) {
   const list = Array.isArray(nodes) ? nodes : []
   const queryNorm = normalizeText(query)
   const roleNorm = normalizeText(role)
-  const scored: Array<{ node: any; score: number }> = []
+  const roleKey = roleNorm.replace(/\s+/g, '')
+  const roleOnly = !queryNorm && !!roleNorm
+  if (!queryNorm && !roleOnly) return []
+  const scored: Array<{ node: any; score: number; depth: number }> = []
   for (const node of list) {
-    if (roleNorm && normalizeText(node.control).replace(/\s+/g, '') !== roleNorm.replace(/\s+/g, '')) continue
+    if (!node || typeof node !== 'object') continue
+    if (roleNorm && normalizeText(node.control).replace(/\s+/g, '') !== roleKey) continue
+    if (roleOnly) {
+      const named = String(node.name || '').trim().length > 0
+      scored.push({ node, score: named ? 1 : 0.5, depth: typeof node.depth === 'number' ? node.depth : 999 })
+      continue
+    }
     const score = scoreNode(node, queryNorm)
-    if (score > 0) scored.push({ node, score })
+    if (score > 0) scored.push({ node, score, depth: typeof node.depth === 'number' ? node.depth : 999 })
   }
-  scored.sort((a, b) => b.score - a.score)
+  scored.sort((a, b) => (b.score - a.score) || (a.depth - b.depth))
   return scored.slice(0, 10).map((s) => s.node)
 }
 
@@ -281,18 +336,29 @@ function getNodeByRef(nodes, ref) {
 }
 
 /* Refs are displayed as [42] in snapshots, so models echo that back:
-   accept brackets, whitespace and loose "ref 42" forms. Input without
-   digits stays NaN and misses loudly downstream, as before. */
+   accept brackets, whitespace and loose "ref 42" forms. Refs are positive
+   integers only - decimals, embedded numbers and other text stay NaN. */
 function normalizeRefInput(ref) {
-  if (typeof ref === 'number') return ref
-  const found = String(ref || '').match(/-?\d+/)
-  return found ? Number(found[0]) : NaN
+  if (typeof ref === 'number') {
+    if (!Number.isFinite(ref) || !Number.isInteger(ref) || ref <= 0) return NaN
+    return ref
+  }
+  const text = String(ref === undefined || ref === null ? '' : ref).trim()
+  if (!text) return NaN
+  let match = text.match(/^\[?\s*(\d+)\s*\]?$/)
+  if (!match) match = text.match(/^ref\s+(\d+)$/i)
+  if (!match) return NaN
+  const n = Number(match[1])
+  if (!Number.isSafeInteger(n) || n <= 0) return NaN
+  return n
 }
 
 function formatNodeLine(node) {
-  const label = node.name ? ` "${node.name}"` : ''
+  const name = sanitizeUiaNodeText(node && node.name, MAX_NAME_LENGTH).replace(/"/g, "'")
+  const control = sanitizeUiaNodeText(node && node.control, 60)
+  const label = name ? ` "${name}"` : ''
   const r = node.rect
-  return `[${node.ref}] ${node.control}${label} (${r.x},${r.y} ${r.w}x${r.h})`
+  return `[${node.ref}] ${control}${label} (${r.x},${r.y} ${r.w}x${r.h})`
 }
 
 /**
@@ -340,4 +406,8 @@ module.exports = {
   isTreeOpaque,
   escapeSendKeysChar,
   normalizeRefInput,
+  clampUiaInt,
+  sanitizeNodeText: sanitizeUiaNodeText,
+  MAX_NAME_LENGTH,
+  MAX_AUTOMATION_ID_LENGTH,
 }
