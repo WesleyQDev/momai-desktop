@@ -412,7 +412,8 @@ describe('buildActTerminalInstruction', () => {
       finalText: 'y',
     })
     expect(msg).toContain('TASK STOPPED')
-    expect(msg).toContain('desktop_act de novo')
+    expect(msg).toContain('tente de novo')
+    expect(msg).not.toContain('desktop_act')
     expect(msg).toContain('Nao explique passo manual')
   })
 
@@ -426,7 +427,8 @@ describe('buildActTerminalInstruction', () => {
     })
     expect(msg).toContain('TASK DONE')
     expect(msg).toContain('OBJETIVO')
-    expect(msg).toContain('desktop_act de novo')
+    expect(msg).toContain('passos restantes')
+    expect(msg).not.toContain('desktop_act')
     expect(msg).toContain('nunca despeje')
   })
 })
