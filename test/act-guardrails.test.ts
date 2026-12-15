@@ -62,8 +62,20 @@ describe('shouldBlockForeground (contract recap)', () => {
   it('blocks by default and honors explicit per-step consent', () => {
     expect(shouldBlockForeground({ askBeforeForeground: true }, undefined)).toBe(true)
     expect(shouldBlockForeground({ askBeforeForeground: true }, true)).toBe(false)
-    expect(shouldBlockForeground({ backgroundOnly: true }, true)).toBe(false)
+    /* backgroundOnly means "never take over mouse or keyboard", even with per-step consent. */
+    expect(shouldBlockForeground({ backgroundOnly: true }, true)).toBe(true)
     expect(shouldBlockForeground({ backgroundOnly: false, askBeforeForeground: false }, undefined)).toBe(false)
+  })
+
+  it('fails closed for missing/null/ambiguous settings and consent', () => {
+    expect(shouldBlockForeground(undefined, undefined)).toBe(true)
+    expect(shouldBlockForeground(null, undefined)).toBe(true)
+    expect(shouldBlockForeground({}, undefined)).toBe(true)
+    expect(shouldBlockForeground({ askBeforeForeground: null }, undefined)).toBe(true)
+    expect(shouldBlockForeground({ askBeforeForeground: 'True' }, undefined)).toBe(true)
+    expect(shouldBlockForeground({ askBeforeForeground: 'True' }, 'True')).toBe(false)
+    expect(shouldBlockForeground({ askBeforeForeground: null }, true)).toBe(false)
+    expect(shouldBlockForeground({ askBeforeForeground: 'False' }, undefined)).toBe(false)
   })
 })
 
@@ -76,6 +88,10 @@ describe('foregroundPayloadFlag', () => {
   it('sends no flag when consent or open guardrails allow the foreground', () => {
     expect(foregroundPayloadFlag({ askBeforeForeground: true }, true)).toEqual({})
     expect(foregroundPayloadFlag({ backgroundOnly: false, askBeforeForeground: false }, undefined)).toEqual({})
+  })
+
+  it('keeps backgroundOnly strict even when consent is passed', () => {
+    expect(foregroundPayloadFlag({ backgroundOnly: true }, true)).toEqual({ backgroundOnly: true })
   })
 })
 

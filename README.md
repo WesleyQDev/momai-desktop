@@ -24,7 +24,7 @@ MomAI Desktop lets your assistant open programs, folders, and files on your comp
 
 ## Privacy
 
-The extension only acts when you ask. Screenshots, replay captures, and preferences stay on your computer, and old screenshots are deleted over time. When you ask for a screen description, the image goes to the vision model active in MomAI and comes back as text. Your user account permissions still apply.
+The extension only acts when you ask. Screenshots, replay captures, and preferences stay on your computer, and old screenshots are deleted over time. Screenshots and screen descriptions save files on disk or send the image to the vision model only after the action is allowed: window captures respect the allowed apps list, and screen captures require the active app to be allowed (they include every visible window). Your user account permissions still apply.
 
 ## Permissions
 

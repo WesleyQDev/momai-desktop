@@ -126,7 +126,7 @@ describe('foreground escalation guard', () => {
 
   it('blocks foreground when background-only or consent is missing', () => {
     expect(shouldBlockForeground({ backgroundOnly: true }, false)).toBe(true)
-    expect(shouldBlockForeground({ backgroundOnly: true }, true)).toBe(false)
+    expect(shouldBlockForeground({ backgroundOnly: true }, true)).toBe(true)
     expect(shouldBlockForeground({ backgroundOnly: false, askBeforeForeground: true }, false)).toBe(true)
     expect(shouldBlockForeground({ backgroundOnly: false, askBeforeForeground: false }, false)).toBe(false)
   })
@@ -139,8 +139,8 @@ describe('foreground escalation guard', () => {
 })
 
 describe('background settings defaults', () => {
-  it('prefers background without asking first (user approved open default)', () => {
+  it('keeps background-first behavior but requires approval before foreground takeover', () => {
     expect(runs.defaultSettings().backgroundOnly).toBe(false)
-    expect(runs.defaultSettings().askBeforeForeground).toBe(false)
+    expect(runs.defaultSettings().askBeforeForeground).toBe(true)
   })
 })

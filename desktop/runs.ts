@@ -6,7 +6,10 @@ const snapshots = new Map<string, { snapshot: any; storedAt: number }>()
 const runs = new Map<string, any>()
 let snapshotSeq = 0
 let runSeq = 0
-let settingsCache: any = null
+/* Cache only a successfully resolved load per host bridge; a failed or
+   timed-out storage read is retried on the next call instead of pinning
+   permissive defaults for the worker lifetime. */
+const settingsStates: WeakMap<object, { value: any; pending: Promise<any> | null }> = new WeakMap()
 
 function nowIso() {
   return new Date().toISOString()
@@ -137,65 +140,186 @@ function finishRun(runId, status) {
 /* ── Settings (allowlist, limits, replay, safe-stop) ───── */
 
 function clampInt(value, fallback, min, max) {
+  if (value === undefined || value === null || value === '') return fallback
   const n = Number(value)
   if (!Number.isFinite(n)) return fallback
   return Math.min(max, Math.max(min, Math.round(n)))
 }
 
 function defaultSettings() {
-  return { allowedApps: [], recordVisuals: true, maxSteps: 50, maxRunMinutes: 10, safeStop: true, backgroundOnly: false, askBeforeForeground: false }
+  return {
+    allowedApps: [],
+    recordVisuals: true,
+    maxSteps: 50,
+    maxRunMinutes: 10,
+    safeStop: true,
+    backgroundOnly: false,
+    /* Safe contract: foreground takeovers require explicit user consent
+       (allowForeground:true) unless the user explicitly turns this off. */
+    askBeforeForeground: true,
+  }
 }
 
 /* Boolean flags arrive stringified from some hosts ("True"): accept true,
-   "true" (any case, trimmed) and 1, like the worker's isTrueFlag. Used
-   with an explicit fallback so missing keys keep their defaults. */
+   "true" (any case, trimmed), 1 and 0/False. Null/undefined or ambiguous
+   values keep the explicit fallback so missing consent semantics fail safe. */
 function asBool(value, fallback) {
-  if (value === undefined) return fallback
-  if (value === true) return true
-  if (typeof value === 'number') return value === 1
-  if (typeof value === 'string') return value.trim().toLowerCase() === 'true'
-  return false
+  if (value === undefined || value === null) return fallback
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'number') {
+    if (value === 1) return true
+    if (value === 0) return false
+    return fallback
+  }
+  if (typeof value === 'string') {
+    const s = value.trim().toLowerCase()
+    if (s === 'true' || s === '1') return true
+    if (s === 'false' || s === '0') return false
+  }
+  return fallback
+}
+
+function normalizeAllowedApps(value) {
+  if (!Array.isArray(value)) return []
+  return value
+    .map((app) => String(app === undefined || app === null ? '' : app).trim())
+    .filter(Boolean)
+}
+
+/* Single normalization point for stored/default settings. Null booleans and
+   missing fields fall back to the safe defaults instead of silently turning
+   into false. */
+function normalizeSettings(input) {
+  const stored = input && typeof input === 'object' && !Array.isArray(input) ? input : {}
+  return {
+    allowedApps: normalizeAllowedApps(stored.allowedApps),
+    recordVisuals: asBool(stored.recordVisuals, true),
+    maxSteps: clampInt(stored.maxSteps, 50, 1, 100),
+    maxRunMinutes: clampInt(stored.maxRunMinutes, 10, 0, 120),
+    safeStop: asBool(stored.safeStop, true),
+    backgroundOnly: asBool(stored.backgroundOnly, false),
+    askBeforeForeground: asBool(stored.askBeforeForeground, true),
+  }
+}
+
+const SETTINGS_PATCH_KEYS = [
+  'allowedApps',
+  'recordVisuals',
+  'maxSteps',
+  'maxRunMinutes',
+  'safeStop',
+  'backgroundOnly',
+  'askBeforeForeground',
+]
+
+/* True when a settings call carries any writable field (used to reject
+   model-side writes on the read-only tool). */
+function hasSettingsPatch(patch) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return false
+  return SETTINGS_PATCH_KEYS.some((key) => patch[key] !== undefined)
+}
+
+function parseRangeInt(value, field, min, max) {
+  const raw = typeof value === 'string' ? value.trim() : value
+  const n = typeof raw === 'number' ? raw : Number(raw)
+  if (raw === '' || raw === null || raw === undefined || !Number.isFinite(n) || !Number.isInteger(n) || n < min || n > max) {
+    throw new Error(`${field} must be an integer between ${min} and ${max}`)
+  }
+  return n
+}
+
+function applySettingsPatch(current, patch) {
+  const p = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {}
+  const has = (key) => p[key] !== undefined && p[key] !== null
+  const next = { ...current }
+  if (has('allowedApps')) {
+    if (!Array.isArray(p.allowedApps)) throw new Error('allowedApps must be an array of program names')
+    next.allowedApps = normalizeAllowedApps(p.allowedApps)
+  }
+  if (has('recordVisuals')) next.recordVisuals = asBool(p.recordVisuals, current.recordVisuals)
+  if (has('maxSteps')) next.maxSteps = parseRangeInt(p.maxSteps, 'maxSteps', 1, 100)
+  if (has('maxRunMinutes')) next.maxRunMinutes = parseRangeInt(p.maxRunMinutes, 'maxRunMinutes', 0, 120)
+  if (has('safeStop')) next.safeStop = asBool(p.safeStop, current.safeStop)
+  if (has('backgroundOnly')) next.backgroundOnly = asBool(p.backgroundOnly, current.backgroundOnly)
+  if (has('askBeforeForeground')) next.askBeforeForeground = asBool(p.askBeforeForeground, current.askBeforeForeground)
+  return normalizeSettings(next)
+}
+
+function settingsStateFor(momai) {
+  const key = momai && (typeof momai === 'object' || typeof momai === 'function') ? momai : null
+  if (!key) return { value: null, pending: null }
+  let state = settingsStates.get(key)
+  if (!state) {
+    state = { value: null, pending: null }
+    settingsStates.set(key, state)
+  }
+  return state
+}
+
+/* Strict load (throws on storage failure) shared by saveSettings so a failed
+   read never lets a partial patch overwrite stored values. Concurrent calls
+   share one in-flight storage read; only a resolved load is cached. */
+function loadSettingsStrict(momai) {
+  const state = settingsStateFor(momai)
+  if (state.value) return Promise.resolve(state.value)
+  if (state.pending) return state.pending
+  if (!momai || !momai.storage || typeof momai.storage.get !== 'function') {
+    return Promise.reject(new Error('Settings storage unavailable'))
+  }
+  let getPromise
+  try {
+    getPromise = Promise.resolve(momai.storage.get('desktop-settings'))
+  } catch (err) {
+    return Promise.reject(err)
+  }
+  const pending = getPromise
+    .then((stored) => {
+      const normalized = normalizeSettings(stored)
+      state.value = normalized
+      return normalized
+    })
+    .finally(() => {
+      if (state.pending === pending) state.pending = null
+    })
+  state.pending = pending
+  return pending
 }
 
 async function loadSettings(momai) {
-  if (settingsCache) return settingsCache
-  settingsCache = defaultSettings()
   try {
-    const stored = await momai.storage.get('desktop-settings')
-    if (stored && typeof stored === 'object') {
-      settingsCache = {
-        allowedApps: Array.isArray(stored.allowedApps) ? stored.allowedApps : [],
-        recordVisuals: asBool(stored.recordVisuals, true),
-        maxSteps: clampInt(stored.maxSteps, 50, 1, 100),
-        maxRunMinutes: clampInt(stored.maxRunMinutes, 10, 0, 120),
-        safeStop: asBool(stored.safeStop, true),
-        backgroundOnly: asBool(stored.backgroundOnly, false),
-        askBeforeForeground: asBool(stored.askBeforeForeground, false),
-      }
-    }
+    return await loadSettingsStrict(momai)
   } catch {
-    /* storage unavailable: keep in-memory defaults */
+    /* Storage failure/timeout: return safe defaults for this call only and
+       keep no cache so the next call retries. */
+    return defaultSettings()
   }
-  return settingsCache
 }
 
 async function saveSettings(momai, patch) {
-  const current = await loadSettings(momai)
-  settingsCache = {
-    allowedApps: Array.isArray(patch.allowedApps) ? patch.allowedApps : current.allowedApps,
-    recordVisuals: patch.recordVisuals !== undefined ? asBool(patch.recordVisuals, current.recordVisuals) : current.recordVisuals,
-    maxSteps: patch.maxSteps !== undefined ? clampInt(patch.maxSteps, current.maxSteps, 1, 100) : current.maxSteps,
-    maxRunMinutes: patch.maxRunMinutes !== undefined ? clampInt(patch.maxRunMinutes, current.maxRunMinutes, 0, 120) : current.maxRunMinutes,
-    safeStop: patch.safeStop !== undefined ? asBool(patch.safeStop, current.safeStop) : current.safeStop,
-    backgroundOnly: patch.backgroundOnly !== undefined ? asBool(patch.backgroundOnly, current.backgroundOnly) : current.backgroundOnly,
-    askBeforeForeground: patch.askBeforeForeground !== undefined ? asBool(patch.askBeforeForeground, current.askBeforeForeground) : current.askBeforeForeground,
+  const current = await loadSettingsStrict(momai)
+  const next = applySettingsPatch(current, patch)
+  if (!momai || !momai.storage || typeof momai.storage.set !== 'function') {
+    throw new Error('Settings storage unavailable')
   }
-  try {
-    await momai.storage.set('desktop-settings', settingsCache)
-  } catch {
-    /* best effort */
-  }
-  return settingsCache
+  /* Write failures propagate: the cache only changes after a successful
+     persist, so callers can surface the error and retry safely. */
+  await momai.storage.set('desktop-settings', next)
+  settingsStateFor(momai).value = next
+  return next
+}
+
+/* Foreground consent policy shared by every automation path.
+   - backgroundOnly strictly forbids mouse/keyboard takeover (even with
+     allowForeground), matching its documented "never" promise.
+   - askBeforeForeground defaults to true: ambiguous/missing/null settings
+     fail closed and need explicit allowForeground:true.
+   - explicit askBeforeForeground:false means the user opted out of asking. */
+function shouldBlockForegroundPolicy(settings, explicitConsent) {
+  const s = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {}
+  if (asBool(s.backgroundOnly, false) === true) return true
+  const ask = asBool(s.askBeforeForeground, true)
+  if (ask === false) return false
+  return !(asBool(explicitConsent, false) === true)
 }
 
 function isAppAllowed(settings, appName) {
@@ -249,9 +373,15 @@ module.exports = {
   appendStep,
   finishRun,
   defaultSettings,
+  normalizeSettings,
+  normalizeAllowedApps,
+  hasSettingsPatch,
+  parseRangeInt,
   loadSettings,
+  loadSettingsStrict,
   saveSettings,
   isAppAllowed,
+  shouldBlockForegroundPolicy,
   emitRunEvent,
   buildRunCard,
 }

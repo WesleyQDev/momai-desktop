@@ -37,11 +37,12 @@ precisa tirar snapshot de novo entre um passo e outro.
 | `desktop_press {ref, key, snapshotId?}` | Pressiona tecla com a ref focada (SendKeys: `{ENTER}`, `{TAB}`, `^c`) |
 | `desktop_describe {question?, screen?, app?}` | Detalha o que aparece numa tela ou janela, para orientar em área opaca. Precisa de modelo com visão |
 | `desktop_screenshot {scope?, screen?, app?}` | Print = arquivo, sem chat. `scope:"display"` (padrão), `"all"` (todos os monitores) ou `"window"` com `app`. Devolve caminhos absolutos |
-| `desktop_show_image {paths, title?}` | Mostra no chat imagens já salvas (caminhos do `desktop_screenshot` ou qualquer imagem) |
+| `desktop_show_image {paths, title?}` | Mostra no chat imagens já salvas (caminhos do `desktop_screenshot` ou qualquer imagem; até 6 por chamada) |
 | `desktop_get_run {runId?}` | Mostra a execução com a linha do tempo dos passos |
 
 `desktop_get_frames`, `desktop_list_runs` e `desktop_settings` são de uso do
-page: o modelo não precisa chamar.
+page: o modelo não precisa chamar. `desktop_settings` é somente leitura; os
+guardrails são alterados pelo usuário na página do MomAI Desktop.
 
 ## Gramática
 
@@ -90,6 +91,7 @@ Exemplo ("abra o <programa>, crie um novo <documento> e digite <texto>"):
 
 ## Regras
 
+- A lista de programas permitidos vale também para capturas: `desktop_screenshot`/`desktop_describe` com `scope:"window"` exigem o app alvo permitido; prints de tela exigem o app ativo permitido e incluem todas as janelas visíveis
 - Clique ou digite só com refs do último resultado, dentro do mesmo `snapshotId` (~90s de validade)
 - Se o snapshot avisar que a janela ativa mudou, pare e avise o usuário: não clique nem digite na janela errada
 - Passos que precisam do primeiro plano (`press`, fallback de mouse/teclado) são recusados pelos guardrails: peça a confirmação e repita com `allowForeground:true`

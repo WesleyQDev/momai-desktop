@@ -24,7 +24,7 @@ MomAI Desktop lascia che l'assistente apra programmi, cartelle e file sul tuo co
 
 ## Privacy
 
-L'estensione agisce solo quando glielo chiedi. Gli screenshot, le immagini del replay e le preferenze restano sul tuo computer, e gli screenshot vecchi vengono eliminati nel tempo. Quando chiedi una descrizione dello schermo, l'immagine va al modello di visione attivo in MomAI e torna come testo. I permessi del tuo account utente restano validi.
+L'estensione agisce solo quando glielo chiedi. Gli screenshot, le immagini del replay e le preferenze restano sul tuo computer, e gli screenshot vecchi vengono eliminati nel tempo. Le catture di finestre rispettano l'elenco dei programmi consentiti; le catture dello schermo richiedono che l'app attiva sia consentita e includono tutte le finestre visibili. Quando chiedi una descrizione dello schermo, l'immagine va al modello di visione attivo in MomAI e torna come testo. I permessi del tuo account utente restano validi.
 
 ## Permessi
 

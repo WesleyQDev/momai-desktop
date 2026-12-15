@@ -34,6 +34,8 @@ export interface DesktopSettings {
   maxSteps: number
   maxRunMinutes: number
   safeStop: boolean
+  backgroundOnly: boolean
+  askBeforeForeground: boolean
 }
 
 export interface ReplayFrame {

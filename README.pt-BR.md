@@ -24,7 +24,7 @@ O MomAI Desktop deixa o assistente abrir programas, pastas e arquivos no seu com
 
 ## Privacidade
 
-A extensão só age quando você pede. Os prints, as capturas do replay e as preferências ficam no seu computador, e os prints antigos são apagados com o tempo. Quando você pede para descrever a tela, a imagem vai para o modelo de visão ativo no MomAI e volta como texto. As permissões da sua conta de usuário continuam valendo.
+A extensão só age quando você pede. Os prints, as capturas do replay e as preferências ficam no seu computador, e os prints antigos são apagados com o tempo. Prints de janela respeitam a lista de programas permitidos; prints de tela exigem o app ativo permitido e incluem todas as janelas visíveis. Quando você pede para descrever a tela, a imagem vai para o modelo de visão ativo no MomAI e volta como texto. As permissões da sua conta de usuário continuam valendo.
 
 ## Permissões
 

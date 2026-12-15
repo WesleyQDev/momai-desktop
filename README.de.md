@@ -24,7 +24,7 @@ MomAI Desktop lässt den Assistenten Programme, Ordner und Dateien auf Ihrem Com
 
 ## Datenschutz
 
-Die Erweiterung handelt nur, wenn Sie es verlangen. Screenshots, Replay-Bilder und Einstellungen bleiben auf Ihrem Computer, alte Screenshots werden mit der Zeit gelöscht. Wenn Sie eine Bildschirmbeschreibung anfordern, geht das Bild an das aktive Bildmodell in MomAI und kommt als Text zurück. Die Berechtigungen Ihres Benutzerkontos gelten weiterhin.
+Die Erweiterung handelt nur, wenn Sie es verlangen. Screenshots, Replay-Bilder und Einstellungen bleiben auf Ihrem Computer, alte Screenshots werden mit der Zeit gelöscht. Fensteraufnahmen beachten die Liste erlaubter Programme; Bildschirmaufnahmen erfordern ein erlaubtes aktives Programm und enthalten alle sichtbaren Fenster. Wenn Sie eine Bildschirmbeschreibung anfordern, geht das Bild an das aktive Bildmodell in MomAI und kommt als Text zurück. Die Berechtigungen Ihres Benutzerkontos gelten weiterhin.
 
 ## Berechtigungen
 
