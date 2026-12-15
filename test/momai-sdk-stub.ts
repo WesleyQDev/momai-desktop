@@ -1,6 +1,6 @@
 /**
  * Runtime stand-in for the host-provided `momai:sdk` module, aliased by
- * vitest.config.ts. Tests install a fake SDK on
+ * vitest.config.mts. Tests install a fake SDK on
  * `globalThis.__momaiSdkMock`; without one, getSDK throws like a missing
  * host bridge, which production code already guards against.
  */

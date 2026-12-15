@@ -90,8 +90,12 @@ for (const rel of [ui.page, ui.panel]) {
   }
 }
 const toolNames = new Set(tools.map((tool) => tool && tool.name))
+// Hidden page/host route hooks are intentionally absent from manifest.tools
+// (the runtime rejects model/chat calls for them); keep the explicit list in
+// sync with test/manifest-contract.test.ts.
+const hiddenRouteTools = new Set(['desktop_page_settings'])
 for (const route of manifest.routes || []) {
-  if (route && route.tool && !toolNames.has(route.tool)) {
+  if (route && route.tool && !toolNames.has(route.tool) && !hiddenRouteTools.has(route.tool)) {
     issues.push(`route ${route.path} targets tool not in manifest.tools: ${route.tool}`)
   }
 }

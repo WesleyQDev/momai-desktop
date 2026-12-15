@@ -40,7 +40,7 @@ const WF_PROTECTED_TOP_FILES = new Set([
 
 const WF_PROTECTED_EXTENSIONS = new Set(['.ps1', '.ts', '.tsx', '.js', '.mjs', '.cjs'])
 
-function normalizeRelativePath(relativePath) {
+function normalizeRelativePath(relativePath: unknown) {
   const raw = String(relativePath === undefined || relativePath === null ? '' : relativePath)
   if (!raw || raw.includes('\0')) return null
   if (wfPath.isAbsolute(raw) || /^[a-zA-Z]:[\\/]/.test(raw)) return null
@@ -50,7 +50,7 @@ function normalizeRelativePath(relativePath) {
   return normalized.replace(/^\.\//, '')
 }
 
-function isProtectedExtensionPath(relativePath) {
+function isProtectedExtensionPath(relativePath: unknown) {
   const normalized = normalizeRelativePath(relativePath)
   if (!normalized) return true
   const lower = normalized.toLowerCase()
@@ -62,7 +62,7 @@ function isProtectedExtensionPath(relativePath) {
   return false
 }
 
-function isWithinBase(baseReal, candidate) {
+function isWithinBase(baseReal: string, candidate: string) {
   const base = wfPath.resolve(baseReal)
   const target = wfPath.resolve(candidate)
   if (process.platform === 'win32') {
@@ -73,7 +73,7 @@ function isWithinBase(baseReal, candidate) {
   return target === base || target.startsWith(base + wfPath.sep)
 }
 
-function resolveLexicalTarget(baseResolved, relativePath, label) {
+function resolveLexicalTarget(baseResolved: string, relativePath: unknown, label: string) {
   const rel = normalizeRelativePath(relativePath)
   if (!rel) throw new Error(`${label}: invalid relative path`)
   const full = wfPath.resolve(baseResolved, rel)
@@ -83,11 +83,11 @@ function resolveLexicalTarget(baseResolved, relativePath, label) {
   return { rel, full }
 }
 
-async function realBase(baseDir) {
+async function realBase(baseDir: unknown) {
   return wfFs.realpath(wfPath.resolve(String(baseDir || '.')))
 }
 
-async function resolveRealTarget(baseReal, full, label) {
+async function resolveRealTarget(baseReal: string, full: string, label: string) {
   // Verify every existing path component resolves under the real base, so a
   // symlink/junction cannot redirect reads or writes outside the extension.
   const parent = wfPath.dirname(full)
@@ -117,7 +117,7 @@ async function resolveRealTarget(baseReal, full, label) {
   }
 }
 
-async function loadConfinedAssetFile(baseDir, relativePath) {
+async function loadConfinedAssetFile(baseDir: unknown, relativePath: unknown) {
   const baseResolved = wfPath.resolve(String(baseDir || '.'))
   const baseReal = await realBase(baseResolved)
   const target = resolveLexicalTarget(baseResolved, relativePath, 'loadAsset')
@@ -138,7 +138,7 @@ async function loadConfinedAssetFile(baseDir, relativePath) {
   return { bytes, text: new TextDecoder().decode(bytes) }
 }
 
-async function saveConfinedFile(baseDir, relativePath, content) {
+async function saveConfinedFile(baseDir: unknown, relativePath: unknown, content: unknown) {
   const baseResolved = wfPath.resolve(String(baseDir || '.'))
   const baseReal = await realBase(baseResolved)
   const target = resolveLexicalTarget(baseResolved, relativePath, 'saveFile')

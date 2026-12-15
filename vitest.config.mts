@@ -15,5 +15,12 @@ export default defineConfig({
   },
   test: {
     include: ['test/**/*.test.ts', 'test/**/*.test.tsx'],
+    coverage: {
+      provider: 'v8',
+      reporter: ['text-summary', 'html'],
+      reportsDirectory: './coverage',
+      include: ['runtime.ts', 'worker.ts', 'ipc-storage.ts', 'desktop/**/*.ts', 'uia/**/*.ts'],
+      exclude: ['test/**', 'dist/**', 'node_modules/**'],
+    },
   },
 })

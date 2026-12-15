@@ -32,7 +32,7 @@ const MAX_DEPTH_LIMIT = 16
 const MAX_NAME_LENGTH = 200
 const MAX_AUTOMATION_ID_LENGTH = 120
 
-function clampUiaInt(value, fallback, min, max) {
+function clampUiaInt(value: unknown, fallback: number, min: number, max: number): number {
   if (value === undefined || value === null || value === '') return fallback
   const n = typeof value === 'number' ? value : Number(value)
   if (!Number.isFinite(n)) return fallback
@@ -42,7 +42,7 @@ function clampUiaInt(value, fallback, min, max) {
   return i
 }
 
-function sanitizeUiaNodeText(value, maxLength) {
+function sanitizeUiaNodeText(value: unknown, maxLength: number): string {
   const source = String(value === undefined || value === null ? '' : value)
   if (!source) return ''
   const limit = maxLength && maxLength > 0 ? maxLength : MAX_NAME_LENGTH
@@ -286,7 +286,7 @@ function assignRefs(rawNodes: any[], opts?: { maxNodes?: number; maxDepth?: numb
     enabled: raw.enabled !== false,
     depth: typeof raw.depth === 'number' ? raw.depth : 0,
     path: Array.isArray(raw.path)
-      ? raw.path.map((seg) => {
+      ? raw.path.map((seg: any) => {
         const s = seg && typeof seg === 'object' ? seg : {}
         const out: any = {
           control: sanitizeUiaNodeText(s.control, 60),

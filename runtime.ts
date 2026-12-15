@@ -1,24 +1,246 @@
-const fs = require('node:fs')
-const path = require('node:path')
-const nodeUrl = require('node:url')
-const { execFile: execFileArgv } = require('node:child_process')
-const uiaNodes = require('./uia/nodes.ts')
-const defaultUiaProvider = require('./uia/provider.ts')
-let uiaProvider = defaultUiaProvider
-const desktopRuns = require('./desktop/runs.ts')
+type RuntimeDirent = { name: string; isDirectory(): boolean; isFile(): boolean }
+interface RuntimeFsPromises {
+  readdir(dirPath: string, opts?: { withFileTypes: true }): Promise<any[]>
+  stat(filePath: string): Promise<{ isFile(): boolean; isDirectory(): boolean; size: number; mtimeMs: number }>
+  mkdir(dirPath: string, opts?: { recursive?: boolean }): Promise<unknown>
+  rm(filePath: string, opts?: { recursive?: boolean; force?: boolean }): Promise<void>
+  readFile(filePath: string): Promise<any>
+}
+interface RuntimeFs {
+  promises: RuntimeFsPromises
+  existsSync(filePath: string): boolean
+  readdirSync(dirPath: string): string[]
+  readdirSync(dirPath: string, opts: { withFileTypes: true }): RuntimeDirent[]
+  statSync(filePath: string): { isFile(): boolean; isDirectory(): boolean; size: number; mtimeMs: number }
+  readFileSync(filePath: string): any
+  mkdirSync(dirPath: string, opts?: { recursive?: boolean }): any
+  renameSync(from: string, to: string): void
+  rmSync(filePath: string, opts?: { recursive?: boolean; force?: boolean }): void
+}
+interface RuntimePathModule {
+  join(...parts: string[]): string
+  resolve(...parts: string[]): string
+  basename(p: string): string
+  dirname(p: string): string
+  extname(p: string): string
+  isAbsolute(p: string): boolean
+  sep: string
+}
+interface RuntimeUrlModule {
+  URL: new (input: string) => { hostname: string }
+}
+interface RuntimeChildProcess {
+  exec(command: string, options: { timeout?: number; windowsHide?: boolean; maxBuffer?: number }, callback: (err: unknown, stdout?: unknown, stderr?: unknown) => void): any
+  exec(command: string, callback: (err: unknown, stdout?: unknown, stderr?: unknown) => void): any
+  execFile(file: string, args: string[], options: { timeout?: number; windowsHide?: boolean; maxBuffer?: number }, callback: (err: unknown, stdout?: unknown, stderr?: unknown) => void): any
+  execFile(file: string, args: string[], callback: (err: unknown, stdout?: unknown, stderr?: unknown) => void): any
+  execFile(file: string, options: { timeout?: number; windowsHide?: boolean; maxBuffer?: number }, callback: (err: unknown, stdout?: unknown, stderr?: unknown) => void): any
+}
+interface UiaNodesModule {
+  normalizeText(value: unknown): string
+  resolveCalculatorKey(raw: unknown): string | null
+  escapeSendKeysChar(ch: unknown): string
+  assignRefs(nodes: unknown, opts?: { maxNodes?: number; maxDepth?: number }): { nodes: any[]; truncated: boolean; totalSeen: number }
+  formatSnapshotForLlm(snapshot: any, maxLines?: number): string
+  isTreeOpaque(nodes: unknown): boolean
+  findNodes(nodes: unknown, query: unknown, role?: unknown): any[]
+  getNodeByRef(nodes: unknown, ref: unknown): any
+  formatNodeLine(node: any): string
+}
+interface UiaProviderModule {
+  isSupported(): boolean
+  dumpTree(scope: string, hwnd?: number): Promise<any>
+  listWindows(): Promise<any>
+  invokeAction(payload: Record<string, any>): Promise<any>
+  actOnTree(payload: Record<string, any>): Promise<any>
+  listDisplays(): Promise<any[]>
+  captureDisplayToFile(outPath: string, opts?: Record<string, unknown>): Promise<any>
+  captureWindowToFile(hwnd: number, outPath: string, opts?: Record<string, unknown>): Promise<any>
+  captureWindowDataUrl(hwnd: number, opts?: Record<string, unknown>): Promise<any>
+  captureDisplayDataUrl(screen: unknown, opts?: Record<string, unknown>): Promise<any>
+  describeImage(question: unknown, dataUrl: unknown): Promise<any>
+  downscaleJpegToLimit(buffer: any, maxWidth: number, quality: number): any
+}
+interface DesktopRunsModule {
+  SNAPSHOT_TTL_MS: number
+  putSnapshot(snapshot: any): string
+  getSnapshot(id: unknown): any
+  latestSnapshot(): { id: string; snapshot: any } | null
+  createRun(objective?: unknown): any
+  getRun(id: unknown): any
+  latestActiveRun(): any
+  listRuns(limit?: unknown): any[]
+  appendStep(runId: string, step: any): any
+  finishRun(runId: string, status: unknown): any
+  defaultSettings(): Record<string, any>
+  loadSettings(momai: any): Promise<Record<string, any>>
+  saveSettings(momai: any, patch: any): Promise<Record<string, any>>
+  isAppAllowed(settings: any, appName: unknown): boolean
+  shouldBlockForegroundPolicy(settings: unknown, explicitConsent: unknown): boolean
+  emitRunEvent(momai: any, eventType: unknown, data: unknown): Promise<void>
+  buildRunCard(run: any): any
+}
+const fs: RuntimeFs = require('node:fs')
+const fsp = fs.promises
+const path: RuntimePathModule = require('node:path')
+const nodeUrl: RuntimeUrlModule = require('node:url')
+const runtimeChildProcess: RuntimeChildProcess = require('node:child_process')
+const execFileArgv = (...args: any[]) => (runtimeChildProcess.execFile as any)(...args)
+const uiaNodes: UiaNodesModule = require('./uia/nodes.ts')
+const defaultUiaProvider: UiaProviderModule = require('./uia/provider.ts')
+let uiaProvider: UiaProviderModule = defaultUiaProvider
+const desktopRuns: DesktopRunsModule = require('./desktop/runs.ts')
+const { createToolRegistry } = require('./desktop/tool-registry.ts') as {
+  createToolRegistry: <Context, Result>(
+    handlers: Record<string, (context: Context) => Promise<Result> | Result>,
+    fallback: (name: string, context: Context) => Result
+  ) => {
+    has(name: string): boolean
+    names(): string[]
+    dispatch(name: string, context: Context): Promise<Result>
+  }
+}
+
+type ScanItem = { name: string; path: string; type: string; category: string; score?: number }
+type PreparedItem = {
+  item: ScanItem
+  nameNorm: string
+  catNorm: string
+  pathNorm: string
+  isFolder: boolean
+  isFile: boolean
+}
+type QueryContext = {
+  q: string
+  vocab: Set<string>
+  qWords: string[]
+  cleanQ: string
+  folderQuery: boolean
+  fileQuery: boolean
+}
+type SnapshotBuildInput = {
+  run: Record<string, any>
+  tree: Record<string, any>
+  scope: string
+  maxLines?: number
+}
+type ToolContext = {
+  toolName: string
+  params: Record<string, any>
+  content: string
+  momai: Record<string, any>
+  threadId?: unknown
+  context?: unknown
+}
+type ToolResult = {
+  tool?: string
+  instruction: string
+  structuredResponse?: any
+  frames?: unknown[]
+  framesTruncated?: boolean
+  framesTotal?: number
+  [key: string]: unknown
+}
+type HandlerMap = Record<string, (ctx: ToolContext) => Promise<ToolResult> | ToolResult>
+type DesktopTrace = {
+  snapshotApp?: string
+  snapshotTitle?: string
+  targetHwnd?: number
+  snapshotId?: string | null
+}
+type StartAppsCacheState = {
+  items: ScanItem[] | null
+  timestamp: number
+}
+type FrameState = {
+  nextSeq: number
+  count: number
+}
+
+function errorMessage(err: unknown, fallback = 'unknown error'): string {
+  if (err && typeof err === 'object' && 'message' in err) {
+    const msg = (err as { message?: unknown }).message
+    if (msg !== undefined && msg !== null && String(msg).trim()) return String(msg)
+  }
+  if (typeof err === 'string' && err.trim()) return err
+  return fallback
+}
+
+/* ──────────────────────────────────────────────
+   Runtime budget / retry constants
+   ────────────────────────────────────────────── */
+
+/* Settle after a navigation submit: the address was just confirmed, so the
+   page needs time to load before any screen read means anything. */
+const NAVIGATION_SETTLE_MS = 2500
+// A run still counts as "current" for this long after its last step.
+const RUN_FRESHNESS_MS = 10 * 60_000
+const MAX_OBJECTIVE_LENGTH = 200
+const SNAPSHOT_MAX_NODES = 120
+const SNAPSHOT_MAX_DEPTH = 8
+const SNAPSHOT_MAIN_MAX_LINES = 60
+const SNAPSHOT_FOLLOWUP_MAX_LINES = 40
+const SNAPSHOT_FOLLOWUP_ACTION_LINES = 18
+const MAX_ACT_STEPS = 100
+const START_APPS_EXEC_TIMEOUT_MS = 8000
+const START_APPS_WATCHDOG_MS = 9000
+const SHELL_APP_LAUNCH_TIMEOUT_MS = 10000
+const OPEN_ITEM_LAUNCH_TIMEOUT_MS = 15000
+
+/* Per-call deadlines and poll intervals keep retries bounded no matter how
+   many rounds/scopes/candidates a step expands into. */
+const ACT_NAME_DEADLINE_MS = 15000
+const ACT_SNAPSHOT_DEADLINE_MS = 4000
+const ACT_LAUNCH_DEADLINE_MS = 10000
+const ACT_CLOSE_DEADLINE_MS = 12000
+const SNAPSHOT_FETCH_DEADLINE_MS = 6500
+const OPENED_ITEM_SCREEN_DEADLINE_MS = 5000
+const ACT_SNAPSHOT_ATTEMPTS = 3
+const ACT_WAIT_DEFAULT_MS = 1000
+const ACT_WAIT_MIN_MS = 200
+const ACT_WAIT_MAX_MS = 10000
+const ACT_TEXT_SIGNATURE_PREFIX = 40
+const MAX_QUERY_LABEL_LENGTH = 120
+const MAX_ACT_HISTORY = 6
+const MAX_GET_RUN_STEPS = 30
+const MAX_LOG_QUERY_LENGTH = 40
+const ACT_NAME_RETRY_MS = 700
+const ACT_SNAPSHOT_RETRY_MS = 800
+const ACT_ACTION_SETTLE_MS = 600
+const ACT_LAUNCH_SETTLE_MS = 2000
+const ACT_LAUNCH_POLL_INTERVAL_MS = 1500
+const ACT_LAUNCH_POLL_ATTEMPTS = 5
+const SNAPSHOT_READ_ATTEMPTS = 2
+const SNAPSHOT_READ_RETRY_MS = 800
+const SNAPSHOT_FETCH_WAIT_ATTEMPTS = 4
+const SNAPSHOT_FETCH_WAIT_INTERVAL_MS = 1500
+const OPENED_ITEM_SCREEN_ATTEMPTS = 5
+const OPENED_ITEM_SCREEN_RETRY_MS = 600
+const SLEEP_ABORT_POLL_MS = 100
+const PRUNE_INTERVAL_MS = 60_000
+const MAX_PARALLEL_DISPLAY_CAPTURES = 3
 
 /* ──────────────────────────────────────────────
    Scan Cache
    ────────────────────────────────────────────── */
 
-const SCAN_CACHE = { items: null, vocab: null, timestamp: 0, buildMs: 0, partial: false }
+const SCAN_CACHE: {
+  items: ScanItem[] | null
+  prepared: PreparedItem[] | null
+  vocab: Set<string> | null
+  timestamp: number
+  buildMs: number
+  partial: boolean
+} = { items: null, prepared: null, vocab: null, timestamp: 0, buildMs: 0, partial: false }
+let indexPromise: Promise<ScanItem[]> | null = null
 // Long cache keeps repeated launches fast: a full disk scan on every call
 // costs seconds and repeats the same program list.
 const CACHE_TTL_MS = 10 * 60_000
+const PARTIAL_CACHE_TTL_MS = 60_000
 // A pathological drive (slow network share, huge profile) must not hang the
-// worker for the whole tool call: the synchronous walk stops after this
-// budget and the index is marked partial, so the next search refreshes it
-// sooner instead of trusting a truncated list for the full TTL.
+// worker for the whole tool call: the walk stops after this budget and the
+// index is marked partial, so the next search refreshes it sooner instead of
+// trusting a truncated list for the full TTL.
 const SCAN_BUDGET_MS = 4000
 let scanDeadline = 0
 
@@ -34,28 +256,31 @@ function getScanCacheTtlMs() {
   return CACHE_TTL_MS
 }
 
-/* Settle after a navigation submit: the address was just confirmed, so the
-   page needs time to load before any screen read means anything. */
-const NAVIGATION_SETTLE_MS = 2500
-
 function getNavigationSettleMs() {
   return NAVIGATION_SETTLE_MS
 }
 
-function getEnv(key) {
+function getEnv(key: string): string {
   return String(process.env[key] || '').trim()
 }
 
-function errorText(err) {
-  if (err && typeof err === 'object' && 'message' in err) return String(err.message)
+function errorText(err: unknown): string {
+  if (err && typeof err === 'object' && 'message' in err) return String((err as { message: unknown }).message)
   return String(err)
 }
 
+/* Builds an absolute path from an env root; an empty env var must never turn
+   into a relative path under the worker's cwd. */
+function envPath(key: string, ...segments: string[]): string | null {
+  const base = getEnv(key)
+  if (!base) return null
+  return path.join(base, ...segments)
+}
 /* ──────────────────────────────────────────────
    Accent Normalization
    ────────────────────────────────────────────── */
 
-function normalizeAccents(str) {
+function normalizeAccents(str: unknown): string {
   return String(str || '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
@@ -66,18 +291,31 @@ function normalizeAccents(str) {
    Windows Indexing (PowerToys/Raycast style)
    ────────────────────────────────────────────── */
 
-function scanWindowsStartMenu() {
+async function readDirEntries(dirPath: string): Promise<any[]> {
+  try {
+    return await fsp.readdir(dirPath, { withFileTypes: true })
+  } catch {
+    return []
+  }
+}
+
+async function yieldToEventLoop(): Promise<void> {
+  await new Promise<void>((resolve) => setTimeout(resolve, 0))
+}
+
+async function scanWindowsStartMenu(): Promise<ScanItem[]> {
   const dirs = [
-    path.join(getEnv('APPDATA'), 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
-    path.join(getEnv('PROGRAMDATA'), 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
-  ]
-  const items = []
-  const seen = new Set()
+    envPath('APPDATA', 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
+    envPath('PROGRAMDATA', 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
+  ].filter((dir): dir is string => Boolean(dir))
+  const items: ScanItem[] = []
+  const seen = new Set<string>()
 
   for (const base of dirs) {
+    if (scanBudgetHit()) break
     if (!fs.existsSync(base)) continue
     try {
-      walkDir(base, items, seen, 'Programa', 2)
+      await walkDir(base, items, seen, 2)
     } catch (err) {
       void debugLog(`scan start menu skipped "${base}": ${errorText(err)}`)
     }
@@ -85,44 +323,55 @@ function scanWindowsStartMenu() {
   return items
 }
 
-function scanDesktop() {
-  const items = []
-  const seen = new Set()
-  const dirs = [
-    path.join(getEnv('USERPROFILE'), 'Desktop'),
-    path.join(getEnv('PUBLIC'), 'Desktop'),
-  ].filter(Boolean)
+/* Desktop is walked once at the deepest depth and emits both shortcuts/apps
+   and document/folder entries, instead of walking the same tree twice. */
+async function scanDesktop(): Promise<ScanItem[]> {
+  const items: ScanItem[] = []
+  const seen = new Set<string>()
+  const userDesktop = envPath('USERPROFILE', 'Desktop')
+  const publicDesktop = envPath('PUBLIC', 'Desktop')
 
-  for (const desktop of dirs) {
-    if (!fs.existsSync(desktop)) continue
+  if (userDesktop && !scanBudgetHit() && fs.existsSync(userDesktop)) {
+    // User Desktop is walked once at the deepest depth and emits both
+    // shortcuts/apps and document/folder entries.
     try {
-      walkDir(desktop, items, seen, 'Atalho', 2)
+      await walkDesktopFolder(userDesktop, items, seen, 3)
     } catch (err) {
-      void debugLog(`scan desktop skipped "${desktop}": ${errorText(err)}`)
+      void debugLog(`scan desktop skipped "${userDesktop}": ${errorText(err)}`)
+    }
+  }
+  if (publicDesktop && !scanBudgetHit() && fs.existsSync(publicDesktop)) {
+    // Public Desktop keeps its original shortcuts-only depth-2 walk.
+    try {
+      await walkDir(publicDesktop, items, seen, 2)
+    } catch (err) {
+      void debugLog(`scan desktop skipped "${publicDesktop}": ${errorText(err)}`)
     }
   }
   return items
 }
 
-function scanProgramFiles() {
+async function scanProgramFiles(): Promise<ScanItem[]> {
   const dirs = [
-    getEnv('LOCALAPPDATA') ? path.join(getEnv('LOCALAPPDATA'), 'Programs') : null,
-    getEnv('PROGRAMFILES'),
-    getEnv('PROGRAMFILES(X86)'),
-  ].filter(Boolean)
+    envPath('LOCALAPPDATA', 'Programs'),
+    envPath('PROGRAMFILES'),
+    envPath('PROGRAMFILES(X86)'),
+  ].filter((dir): dir is string => Boolean(dir))
 
-  const items = []
-  const seen = new Set()
+  const items: ScanItem[] = []
+  const seen = new Set<string>()
 
   for (const base of dirs) {
+    if (scanBudgetHit()) break
     if (!fs.existsSync(base)) continue
     try {
-      const entries = fs.readdirSync(base, { withFileTypes: true })
+      const entries = await readDirEntries(base)
       for (const entry of entries) {
+        if (scanBudgetHit()) break
         if (!entry.isDirectory()) continue
         const dirPath = path.join(base, entry.name)
         try {
-          const subEntries = fs.readdirSync(dirPath, { withFileTypes: true })
+          const subEntries = await readDirEntries(dirPath)
           for (const sub of subEntries) {
             if (scanBudgetHit()) break
             if (sub.name.endsWith('.exe') || sub.name.endsWith('.lnk')) {
@@ -149,22 +398,25 @@ function scanProgramFiles() {
   return items
 }
 
-function scanAppDataPrograms() {
+async function scanAppDataPrograms(): Promise<ScanItem[]> {
   const localAppData = getEnv('LOCALAPPDATA')
   if (!localAppData) return []
 
-  const items = []
-  const seen = new Set()
+  const items: ScanItem[] = []
+  const seen = new Set<string>()
   const base = path.join(localAppData)
-
   try {
-    const entries = fs.readdirSync(base, { withFileTypes: true })
+    const entries = await readDirEntries(base)
     for (const entry of entries) {
+      if (scanBudgetHit()) break
       if (!entry.isDirectory()) continue
       if (entry.name.startsWith('.')) continue
+      // LOCALAPPDATA/Programs is covered by scanProgramFiles (and emits lnk
+      // shortcuts too); skip it here so the same tree is not walked twice.
+      if (entry.name.toLowerCase() === 'programs') continue
       const dirPath = path.join(base, entry.name)
       try {
-        const subEntries = fs.readdirSync(dirPath, { withFileTypes: true })
+        const subEntries = await readDirEntries(dirPath)
         for (const sub of subEntries) {
           if (scanBudgetHit()) break
           if (!sub.isDirectory()) continue
@@ -190,46 +442,43 @@ function scanAppDataPrograms() {
   return items
 }
 
-function scanPathExecutables() {
+async function scanPathExecutables(): Promise<ScanItem[]> {
   const pathEnv = getEnv('PATH')
   if (!pathEnv) return []
 
-  const items = []
-  const seen = new Set()
-  const dirs = pathEnv.split(';').filter(Boolean)
+  const items: ScanItem[] = []
+  const seen = new Set<string>()
+  const dirs = pathEnv.split(';').map((d) => d.trim()).filter(Boolean)
 
   for (const dir of dirs) {
+    if (scanBudgetHit()) break
     if (!fs.existsSync(dir)) continue
-    try {
-      const entries = fs.readdirSync(dir, { withFileTypes: true })
-      for (const entry of entries) {
-        if (scanBudgetHit()) break
-        if (entry.isFile() && /\.(exe|bat|cmd|ps1)$/i.test(entry.name)) {
-          const name = entry.name.replace(/\.(exe|bat|cmd|ps1)$/i, '')
-          const key = `path:${name}`
-          if (seen.has(key)) continue
-          seen.add(key)
-          items.push({
-            name,
-            path: path.join(dir, entry.name),
-            type: 'CLI',
-            category: inferCategory(name, dir),
-          })
-        }
+    const entries = await readDirEntries(dir)
+    for (const entry of entries) {
+      if (scanBudgetHit()) break
+      if (entry.isFile() && /\.(exe|bat|cmd|ps1)$/i.test(entry.name)) {
+        const name = entry.name.replace(/\.(exe|bat|cmd|ps1)$/i, '')
+        const key = `path:${name}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        items.push({
+          name,
+          path: path.join(dir, entry.name),
+          type: 'CLI',
+          category: inferCategory(name, dir),
+        })
       }
-    } catch (err) {
-      void debugLog(`scan PATH skipped "${dir}": ${errorText(err)}`)
     }
   }
   return items
 }
 
-function scanCommonFolders() {
+function scanCommonFolders(): ScanItem[] {
   const userDir = getEnv('USERPROFILE')
   if (!userDir) return []
 
-  const items = []
-  const seen = new Set()
+  const items: ScanItem[] = []
+  const seen = new Set<string>()
   const common = [
     'Desktop', 'Downloads', 'Documents', 'Pictures', 'Music', 'Videos',
     'OneDrive', 'OneDrive - Personal',
@@ -250,57 +499,42 @@ function scanCommonFolders() {
   return items
 }
 
-function scanUserSubfolders() {
+async function scanUserSubfolders(): Promise<ScanItem[]> {
   const userDir = getEnv('USERPROFILE')
   if (!userDir) return []
 
-  const items = []
-  const seen = new Set()
-  walkUserFolder(userDir, items, seen, 'Sistema', 2)
+  const items: ScanItem[] = []
+  const seen = new Set<string>()
+  // Desktop/Documents/Downloads have dedicated deeper scanners below; do not
+  // walk their children again from the profile-level pass.
+  await walkUserFolder(userDir, items, seen, 'Sistema', 2, new Set(['desktop', 'documents', 'downloads']))
   return items
 }
 
-function scanUserDocuments() {
-  const docsDir = path.join(getEnv('USERPROFILE'), 'Documents')
-  if (!fs.existsSync(docsDir)) return []
+async function scanUserDocuments(): Promise<ScanItem[]> {
+  const docsDir = envPath('USERPROFILE', 'Documents')
+  if (!docsDir || !fs.existsSync(docsDir)) return []
 
-  const items = []
-  const seen = new Set()
-  walkUserFolder(docsDir, items, seen, 'Documentos', 3)
+  const items: ScanItem[] = []
+  const seen = new Set<string>()
+  await walkUserFolder(docsDir, items, seen, 'Documentos', 3)
   return items
 }
 
-function scanUserDownloads() {
-  const dlDir = path.join(getEnv('USERPROFILE'), 'Downloads')
-  if (!fs.existsSync(dlDir)) return []
+async function scanUserDownloads(): Promise<ScanItem[]> {
+  const dlDir = envPath('USERPROFILE', 'Downloads')
+  if (!dlDir || !fs.existsSync(dlDir)) return []
 
-  const items = []
-  const seen = new Set()
-  walkUserFolder(dlDir, items, seen, 'Downloads', 3)
+  const items: ScanItem[] = []
+  const seen = new Set<string>()
+  await walkUserFolder(dlDir, items, seen, 'Downloads', 3)
   return items
 }
 
-function scanUserDesktopFiles() {
-  const deskDir = path.join(getEnv('USERPROFILE'), 'Desktop')
-  if (!fs.existsSync(deskDir)) return []
+async function walkDir(dirPath: string, items: ScanItem[], seen: Set<string>, maxDepth: number): Promise<void> {
+  if (maxDepth <= 0 || scanBudgetHit()) return
 
-  const items = []
-  const seen = new Set()
-  walkUserFolder(deskDir, items, seen, 'Desktop', 3)
-  return items
-}
-
-function walkDir(dirPath, items, seen, defaultType, maxDepth) {
-  if (maxDepth <= 0) return
-
-  let entries
-  try {
-    entries = fs.readdirSync(dirPath, { withFileTypes: true })
-  } catch (err) {
-    void debugLog(`walk skipped "${dirPath}": ${errorText(err)}`)
-    return
-  }
-
+  const entries = await readDirEntries(dirPath)
   for (const entry of entries) {
     if (scanBudgetHit()) return
     const fullPath = path.join(dirPath, entry.name)
@@ -309,7 +543,7 @@ function walkDir(dirPath, items, seen, defaultType, maxDepth) {
     if (entry.isDirectory()) {
       seen.add(fullPath)
       if (!entry.name.startsWith('.')) {
-        walkDir(fullPath, items, seen, defaultType, maxDepth - 1)
+        await walkDir(fullPath, items, seen, maxDepth - 1)
       }
       continue
     }
@@ -328,18 +562,54 @@ function walkDir(dirPath, items, seen, defaultType, maxDepth) {
 }
 
 const DOC_FILE_RE = /\.(docx?|xlsx?|pptx?|pdf|txt|md|csv|json|xml|jpg|jpeg|png|gif|mp4|mkv|mp3|wav|zip|rar|7z)$/i
+const EXECUTABLE_FILE_RE = /\.(exe|lnk|bat|cmd)$/i
 
-function walkUserFolder(dirPath, items, seen, category, maxDepth) {
-  if (maxDepth <= 0) return
+async function walkDesktopFolder(dirPath: string, items: ScanItem[], seen: Set<string>, maxDepth: number): Promise<void> {
+  if (maxDepth <= 0 || scanBudgetHit()) return
 
-  let entries
   try {
-    entries = fs.readdirSync(dirPath, { withFileTypes: true })
+    const entries = await readDirEntries(dirPath)
+    for (const entry of entries) {
+      if (scanBudgetHit()) return
+      const fullPath = path.join(dirPath, entry.name)
+      if (seen.has(fullPath)) continue
+
+      if (entry.isDirectory()) {
+        seen.add(fullPath)
+        if (entry.name.startsWith('.') || entry.name === 'AppData') continue
+        items.push({ name: entry.name, path: fullPath, type: 'Pasta', category: 'Desktop' })
+        await walkDesktopFolder(fullPath, items, seen, maxDepth - 1)
+      } else if (EXECUTABLE_FILE_RE.test(entry.name)) {
+        seen.add(fullPath)
+        const displayName = entry.name.replace(EXECUTABLE_FILE_RE, '')
+        items.push({
+          name: displayName,
+          path: fullPath,
+          type: entry.name.toLowerCase().endsWith('.lnk') ? 'Atalho' : 'Programa',
+          category: inferCategory(displayName, dirPath),
+        })
+      } else if (DOC_FILE_RE.test(entry.name)) {
+        seen.add(fullPath)
+        const displayName = entry.name.replace(/\.[^.]+$/, '')
+        items.push({ name: displayName, path: fullPath, type: 'Arquivo', category: 'Desktop' })
+      }
+    }
   } catch (err) {
     void debugLog(`walk skipped "${dirPath}": ${errorText(err)}`)
-    return
   }
+}
 
+async function walkUserFolder(
+  dirPath: string,
+  items: ScanItem[],
+  seen: Set<string>,
+  category: string,
+  maxDepth: number,
+  skipDescend: Set<string> | null = null
+): Promise<void> {
+  if (maxDepth <= 0 || scanBudgetHit()) return
+
+  const entries = await readDirEntries(dirPath)
   for (const entry of entries) {
     if (scanBudgetHit()) return
     const fullPath = path.join(dirPath, entry.name)
@@ -354,7 +624,8 @@ function walkUserFolder(dirPath, items, seen, category, maxDepth) {
         type: 'Pasta',
         category,
       })
-      walkUserFolder(fullPath, items, seen, category, maxDepth - 1)
+      if (skipDescend && skipDescend.has(entry.name.toLowerCase())) continue
+      await walkUserFolder(fullPath, items, seen, category, maxDepth - 1, skipDescend)
     } else if (DOC_FILE_RE.test(entry.name)) {
       seen.add(fullPath)
       const displayName = entry.name.replace(/\.[^.]+$/, '')
@@ -372,17 +643,21 @@ function walkUserFolder(dirPath, items, seen, category, maxDepth) {
    Category Inference
    ────────────────────────────────────────────── */
 
-function categoryTokens(value) {
+function categoryTokens(value: unknown): string[] {
   return normalizeAccents(String(value || ''))
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter(Boolean)
 }
 
-function hasCategoryTerm(tokens, term) {
+function hasCategoryTerm(tokens: string[], term: unknown): boolean {
   const wanted = categoryTokens(term)
   if (wanted.length === 0) return false
-  if (wanted.length === 1) return tokens.includes(wanted[0])
+  if (wanted.length === 1) {
+    const wantedToken = wanted[0]
+    if (wantedToken === undefined) return false
+    return tokens.includes(wantedToken)
+  }
   for (let i = 0; i <= tokens.length - wanted.length; i++) {
     let all = true
     for (let j = 0; j < wanted.length; j++) {
@@ -396,11 +671,11 @@ function hasCategoryTerm(tokens, term) {
   return false
 }
 
-function hasAnyCategoryTerm(tokens, terms) {
+function hasAnyCategoryTerm(tokens: string[], terms: unknown[]): boolean {
   return terms.some((term) => hasCategoryTerm(tokens, term))
 }
 
-function inferCategory(name, dirPath) {
+function inferCategory(name: unknown, dirPath: unknown): string {
   const nameTokens = categoryTokens(name)
   const dirTokens = categoryTokens(dirPath)
 
@@ -428,35 +703,34 @@ function inferCategory(name, dirPath) {
    Build Full Index
    ────────────────────────────────────────────── */
 
-function buildFullIndex() {
+async function buildFullIndex(): Promise<ScanItem[]> {
   scanDeadline = Date.now() + SCAN_BUDGET_MS
   SCAN_CACHE.partial = false
-  const startMenu = scanWindowsStartMenu()
-  const desktop = scanDesktop()
-  const programFiles = scanProgramFiles()
-  const appData = scanAppDataPrograms()
-  const pathExes = scanPathExecutables()
-  const commonFolders = scanCommonFolders()
-  const userSubfolders = scanUserSubfolders()
-  const userDocs = scanUserDocuments()
-  const userDownloads = scanUserDownloads()
-  const userDesktopFiles = scanUserDesktopFiles()
+  const buckets: ScanItem[][] = []
+  const runScan = async (scanner: () => Promise<ScanItem[]> | ScanItem[]): Promise<void> => {
+    if (!scanBudgetHit()) {
+      buckets.push(await scanner())
+    }
+    await yieldToEventLoop()
+  }
+  try {
+    // Order preserved from the original sync walk so duplicate resolution
+    // keeps the same first-seen item.
+    await runScan(scanUserSubfolders)
+    await runScan(scanCommonFolders)
+    await runScan(scanUserDocuments)
+    await runScan(scanUserDownloads)
+    await runScan(scanDesktop)
+    await runScan(scanWindowsStartMenu)
+    await runScan(scanProgramFiles)
+    await runScan(scanAppDataPrograms)
+    await runScan(scanPathExecutables)
+  } finally {
+    scanDeadline = 0
+  }
 
-  const all = [
-    ...userSubfolders,
-    ...commonFolders,
-    ...userDocs,
-    ...userDownloads,
-    ...userDesktopFiles,
-    ...startMenu,
-    ...desktop,
-    ...programFiles,
-    ...appData,
-    ...pathExes,
-  ]
-
-  scanDeadline = 0
-  const seen = new Set()
+  const all = buckets.flat()
+  const seen = new Set<string>()
   return all.filter((item) => {
     const key = `${item.name}|${item.path}`
     if (seen.has(key)) return false
@@ -465,8 +739,8 @@ function buildFullIndex() {
   })
 }
 
-function buildVocabulary(items) {
-  const vocab = new Set()
+function buildVocabulary(items: Array<{ name: string }>): Set<string> {
+  const vocab = new Set<string>()
   for (const item of items) {
     const words = normalizeAccents(item.name).split(/[\s_-]+/).filter((w) => w.length >= 2)
     for (const w of words) vocab.add(w)
@@ -474,7 +748,7 @@ function buildVocabulary(items) {
   return vocab
 }
 
-function filterQueryWords(qWords, vocab) {
+function filterQueryWords(qWords: string[], vocab: Set<string>): string[] {
   return qWords.filter((w) => {
     if (w.length < 2) return false
     if (vocab.has(w)) return true
@@ -489,83 +763,133 @@ function filterQueryWords(qWords, vocab) {
 /* Query words are query-scoped, not item-scoped: computed once per search and
    reused across every candidate. Without this, each item re-walked the whole
    vocabulary, which was the hot spot of a full search. */
-function effectiveQueryWords(q, vocab) {
+function effectiveQueryWords(q: unknown, vocab?: Set<string> | null): string[] {
   const rawQWords = String(q || '').split(/\s+/).filter(Boolean)
   const qWords = vocab && vocab.size > 0 ? filterQueryWords(rawQWords, vocab) : rawQWords
   return qWords.length > 0 ? qWords : rawQWords
 }
 
-function getOrRefreshIndex() {
+async function getOrRefreshIndex(): Promise<ScanItem[]> {
   const now = Date.now()
-  if (SCAN_CACHE.items && now - SCAN_CACHE.timestamp < CACHE_TTL_MS) {
+  const ttl = SCAN_CACHE.partial ? PARTIAL_CACHE_TTL_MS : CACHE_TTL_MS
+  if (SCAN_CACHE.items && now - SCAN_CACHE.timestamp < ttl) {
     return SCAN_CACHE.items
   }
-  const startedAt = Date.now()
-  SCAN_CACHE.items = buildFullIndex()
-  SCAN_CACHE.vocab = buildVocabulary(SCAN_CACHE.items)
-  SCAN_CACHE.buildMs = Date.now() - startedAt
-  // A partial scan refreshes after one minute instead of holding a truncated
-  // list for the full TTL.
-  SCAN_CACHE.timestamp = SCAN_CACHE.partial ? now - (CACHE_TTL_MS - 60_000) : now
-  return SCAN_CACHE.items
+  if (indexPromise) return indexPromise
+  indexPromise = (async () => {
+    const startedAt = Date.now()
+    try {
+      const items = await buildFullIndex()
+      if (items.length === 0) {
+        if (SCAN_CACHE.items && SCAN_CACHE.items.length > 0) {
+          SCAN_CACHE.timestamp = Date.now()
+          return SCAN_CACHE.items
+        }
+        return items
+      }
+      SCAN_CACHE.items = items
+      SCAN_CACHE.prepared = items.map(prepareItem)
+      SCAN_CACHE.vocab = buildVocabulary(items)
+      SCAN_CACHE.buildMs = Date.now() - startedAt
+      SCAN_CACHE.timestamp = Date.now()
+      return items
+    } catch {
+      return SCAN_CACHE.items && SCAN_CACHE.items.length > 0 ? SCAN_CACHE.items : []
+    } finally {
+      indexPromise = null
+    }
+  })()
+  return indexPromise
 }
 
-function getVocabulary() {
-  getOrRefreshIndex()
-  return SCAN_CACHE.vocab || new Set()
+function getVocabulary(): Set<string> {
+  return SCAN_CACHE.vocab || new Set<string>()
 }
 
 /* ──────────────────────────────────────────────
    Scoring Algorithm (semantic fuzzy search)
    ────────────────────────────────────────────── */
 
-function isFolderQuery(query) {
+function isFolderQuery(query: unknown): boolean {
   const q = normalizeAccents(query)
   return /pasta|folder|diret[oó]rio|diret|dir\b|abrir pasta|abrir folder/i.test(q)
 }
 
-function isFileQuery(query) {
+function isFileQuery(query: unknown): boolean {
   const q = normalizeAccents(query)
   return /arquivo|file|documento|doc|pdf|planilha|imagem|foto|photo|video/i.test(q)
 }
 
-function isExplicitOpenQuery(query) {
+function isExplicitOpenQuery(query: unknown): boolean {
   const q = String(query || '').toLowerCase().trim()
   return /^(abra|abrir|executar|iniciar|run|launch|open|start)\b/i.test(q)
 }
 
-function scoreItemDetailed(item, query, precomputed) {
+function prepareItem(item: ScanItem): PreparedItem {
+  return {
+    item,
+    nameNorm: normalizeAccents(item.name),
+    catNorm: normalizeAccents(item.category || ''),
+    pathNorm: normalizeAccents(item.path || ''),
+    isFolder: item.type === 'Pasta',
+    isFile: item.type === 'Arquivo',
+  }
+}
+
+function scoreItemDetailed(item: ScanItem, query: unknown, precomputed?: { vocab?: Set<string>; qWords?: string[] }): { score: number; exact: boolean } {
   const q = normalizeAccents(query).trim()
   if (!q) return { score: 0, exact: false }
 
-  const vocab = precomputed && precomputed.vocab ? precomputed.vocab : getVocabulary()
-  const qWords = precomputed && precomputed.qWords
-    ? precomputed.qWords
-    : effectiveQueryWords(q, vocab)
-  const nameNorm = normalizeAccents(item.name)
-  const catNorm = normalizeAccents(item.category || '')
-  const pathNorm = normalizeAccents(item.path || '')
-  const isFolder = item.type === 'Pasta'
-  const isFile = item.type === 'Arquivo'
-  const folderQuery = isFolderQuery(query)
-  const fileQuery = isFileQuery(query)
 
+  const vocab = precomputed && precomputed.vocab ? precomputed.vocab : getVocabulary()
+  let ctx: QueryContext
+  if (precomputed && precomputed.qWords) {
+    ctx = {
+      q,
+      vocab,
+      qWords: precomputed.qWords,
+      cleanQ: precomputed.qWords.join(' '),
+      folderQuery: isFolderQuery(String(query || '')),
+      fileQuery: isFileQuery(String(query || '')),
+    }
+  } else {
+    ctx = buildQueryContext(query, vocab)
+  }
+  const prepared = prepareItem(item)
+  return scorePreparedItem(prepared, ctx)
+}
+
+function buildQueryContext(query: unknown, vocab: Set<string>): QueryContext {
+  const q = normalizeAccents(query).trim()
+  const qWords = effectiveQueryWords(q, vocab)
+  return {
+    q,
+    vocab,
+    qWords,
+    cleanQ: qWords.join(' '),
+    folderQuery: isFolderQuery(String(query || '')),
+    fileQuery: isFileQuery(String(query || '')),
+  }
+}
+
+function scorePreparedItem(prepared: PreparedItem, ctx: QueryContext): { score: number; exact: boolean } {
+  if (!ctx.q) return { score: 0, exact: false }
   let score = 0
   let nameScore = 0
 
   /* ── Folder queries: heavily prioritize folders ── */
-  if (folderQuery) {
-    nameScore = scoreNameMatch(nameNorm, q, vocab, qWords)
-    if (isFolder) {
+  if (ctx.folderQuery) {
+    nameScore = scoreNameMatch(prepared.nameNorm, ctx.q, ctx.vocab, ctx.qWords)
+    if (prepared.isFolder) {
       score = Math.min(nameScore + 0.15, 1.0)
     } else {
       score = nameScore * 0.2
     }
   }
   /* ── File queries: prioritize files ── */
-  else if (fileQuery) {
-    nameScore = scoreNameMatch(nameNorm, q, vocab, qWords)
-    if (isFile) {
+  else if (ctx.fileQuery) {
+    nameScore = scoreNameMatch(prepared.nameNorm, ctx.q, ctx.vocab, ctx.qWords)
+    if (prepared.isFile) {
       score = Math.min(nameScore + 0.15, 1.0)
     } else {
       score = nameScore * 0.3
@@ -573,25 +897,25 @@ function scoreItemDetailed(item, query, precomputed) {
   }
   /* ── Normal query ── */
   else {
-    nameScore = scoreNameMatch(nameNorm, q, vocab, qWords)
+    nameScore = scoreNameMatch(prepared.nameNorm, ctx.q, ctx.vocab, ctx.qWords)
     score = nameScore
 
     /* Category bonus */
-    if (catNorm.includes(q)) score += 0.1
+    if (prepared.catNorm.includes(ctx.q)) score += 0.1
 
     /* Path bonus */
-    if (pathNorm.includes(q)) score += 0.05
+    if (prepared.pathNorm.includes(ctx.q)) score += 0.05
   }
 
   // Exactness comes from the name match only, never from display bonuses.
   return { score: Math.min(score, 1.0), exact: nameScore >= 1.0 }
 }
 
-function scoreItem(item, query, precomputed) {
+function scoreItem(item: ScanItem, query: unknown, precomputed?: { vocab?: Set<string>; qWords?: string[] }): number {
   return scoreItemDetailed(item, query, precomputed).score
 }
 
-function scoreNameMatch(nameNorm, q, vocab, precomputedWords) {
+function scoreNameMatch(nameNorm: string, q: string, vocab: Set<string>, precomputedWords?: string[]): number {
   const rawQ = String(q || '').trim()
   if (!rawQ) return 0
   q = rawQ
@@ -619,7 +943,7 @@ function scoreNameMatch(nameNorm, q, vocab, precomputedWords) {
   const nameWords = nameNorm.split(/[\s_-]+/)
   let matchCount = 0
   for (const qw of effectiveQWords) {
-    if (nameWords.some((nw) => nw.startsWith(qw) || nw.includes(qw))) {
+    if (nameWords.some((nw: string) => nw.startsWith(qw) || nw.includes(qw))) {
       matchCount++
     }
   }
@@ -646,70 +970,92 @@ function scoreNameMatch(nameNorm, q, vocab, precomputedWords) {
    Open Item
    ────────────────────────────────────────────── */
 
-const openedInSession = new Set()
-
-const START_APPS_CACHE = { items: null, timestamp: 0 }
+const START_APPS_CACHE: { items: Array<{ name: string; appId: string }> | null; timestamp: number } = { items: null, timestamp: 0 }
 const START_APPS_TTL_MS = 5 * 60_000
+let startAppsInFlight: Promise<Array<{ name: string; appId: string }>> | null = null
 
-function fetchStartApps() {
-  return new Promise<any>((resolve) => {
-    if (process.platform !== 'win32') return resolve([])
-    const now = Date.now()
-    if (START_APPS_CACHE.items && now - START_APPS_CACHE.timestamp < START_APPS_TTL_MS) {
-      return resolve(START_APPS_CACHE.items)
-    }
-    let timer = null
-    const done = (items) => {
+function fetchStartApps(): Promise<Array<{ name: string; appId: string }>> {
+  if (process.platform !== 'win32') return Promise.resolve([])
+  const now = Date.now()
+  const cached = START_APPS_CACHE.items
+  if (Array.isArray(cached) && cached.length > 0 && now - START_APPS_CACHE.timestamp < START_APPS_TTL_MS) {
+    return Promise.resolve(cached)
+  }
+  if (startAppsInFlight) return startAppsInFlight
+  startAppsInFlight = new Promise<Array<{ name: string; appId: string }>>((resolve) => {
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const done = (items: Array<{ name: string; appId: string }> | null, success: boolean) => {
+      if (settled) return
+      settled = true
       if (timer) clearTimeout(timer)
-      START_APPS_CACHE.items = items
-      START_APPS_CACHE.timestamp = Date.now()
-      resolve(items)
+      const usable = Array.isArray(items) ? items : []
+      if (success && usable.length > 0) {
+        START_APPS_CACHE.items = usable
+        START_APPS_CACHE.timestamp = Date.now()
+        resolve(usable)
+        return
+      }
+      // Never cache an empty/failed result: the next call retries instead of
+      // trusting a poisoned cache for five minutes.
+      const fallback = Array.isArray(cached) && cached.length > 0
+        ? cached
+        : (START_APPS_CACHE.items && START_APPS_CACHE.items.length > 0 ? START_APPS_CACHE.items : [])
+      resolve(fallback)
     }
     try {
       const child = execFileArgv(
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-Command', 'Get-StartApps | Select-Object Name,AppID | ConvertTo-Json -Compress'],
-        { timeout: 8000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
-        (err, stdout) => {
+        { timeout: START_APPS_EXEC_TIMEOUT_MS, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+        (err: unknown, stdout?: unknown) => {
           if (err) {
             void debugLog(`fetchStartApps failed: ${errorText(err)}`)
-            return done(START_APPS_CACHE.items || [])
+            return done(null, false)
           }
-          return done(parseStartAppsOutput(stdout))
+          const parsed = parseStartAppsOutput(stdout)
+          if (parsed.length === 0) return done(null, false)
+          return done(parsed, true)
         }
       )
       timer = setTimeout(() => {
         try {
-          if (child) child.kill()
+          if (child && typeof child.kill === 'function') child.kill()
         } catch (err) {
           void debugLog(`fetchStartApps timer kill failed: ${errorText(err)}`)
         }
         void debugLog('fetchStartApps timed out')
-        done(START_APPS_CACHE.items || [])
-      }, 9000)
+        done(null, false)
+      }, START_APPS_WATCHDOG_MS)
     } catch (err) {
       void debugLog(`fetchStartApps threw: ${errorText(err)}`)
-      done(START_APPS_CACHE.items || [])
+      done(null, false)
     }
+  }).finally(() => {
+    startAppsInFlight = null
   })
+  return startAppsInFlight
 }
 
 /* An OS launch may outlive our wait without proving failure: report an
    explicit unknown outcome instead of claiming success. */
-function launchTimeoutResult() {
+function launchTimeoutResult(): { ok: false; error: string; uncertain: true } {
   return { ok: false, error: 'timeout', uncertain: true }
 }
 
-function openShellAppsFolderPath(shellPath) {
-  return new Promise<any>((resolve) => {
+function openShellAppsFolderPath(shellPath: unknown): Promise<{ ok: boolean; path?: string; error?: string }> {
+  return new Promise((resolve) => {
     const raw = String(shellPath || '').trim()
     if (!isShellAppsFolderPath(raw)) return resolve({ ok: false, error: 'Not a store path' })
     const invocation = buildStartAppsLaunchInvocation(raw.replace(/^shell:appsfolder\\/i, ''))
-    if (!invocation.ok) return resolve({ ok: false, error: invocation.error })
+    if (!invocation.ok) {
+      const detail = (invocation as { error?: string }).error || 'Invalid AppID'
+      return resolve({ ok: false, error: detail })
+    }
     let settled = false
-    let timer = null
-    let child = null
-    const done = (result) => {
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let child: any = null
+    const done = (result: { ok: boolean; path?: string; error?: string; uncertain?: boolean }) => {
       if (settled) return
       settled = true
       if (timer) clearTimeout(timer)
@@ -719,10 +1065,9 @@ function openShellAppsFolderPath(shellPath) {
       child = execFileArgv(
         invocation.file,
         invocation.args,
-        { timeout: 10000, windowsHide: true },
-        (err) => {
+        { timeout: SHELL_APP_LAUNCH_TIMEOUT_MS, windowsHide: true },
+        (err: unknown) => {
           if (err) return done({ ok: false, error: errorText(err) })
-          openedInSession.add(raw)
           return done({ ok: true, path: raw })
         }
       )
@@ -733,14 +1078,14 @@ function openShellAppsFolderPath(shellPath) {
           void debugLog(`openShellAppsFolderPath timer kill failed: ${errorText(err)}`)
         }
         done(launchTimeoutResult())
-      }, 10000)
+      }, SHELL_APP_LAUNCH_TIMEOUT_MS)
     } catch (err) {
       return done({ ok: false, error: errorText(err) })
     }
   })
 }
 
-function buildOpenItemInvocation(itemPath) {
+function buildOpenItemInvocation(itemPath: unknown): { file: string; args: string[]; path: string } {
   const normalized = path.resolve(String(itemPath || ''))
   if (process.platform === 'win32') {
     return { file: 'explorer.exe', args: [normalized], path: normalized }
@@ -751,30 +1096,32 @@ function buildOpenItemInvocation(itemPath) {
   return { file: 'xdg-open', args: [normalized], path: normalized }
 }
 
-function openItem(itemPath) {
-  return new Promise<any>((resolve) => {
+function openItem(itemPath: unknown): Promise<{ ok: boolean; path?: string; error?: string; uncertain?: boolean }> {
+  return new Promise((resolve) => {
     const raw = String(itemPath || '').trim()
     if (!raw) return resolve({ ok: false, error: t('emptyPath') })
-    if (isShellAppsFolderPath(raw)) return openShellAppsFolderPath(raw).then(resolve)
+    if (isShellAppsFolderPath(raw)) {
+      openShellAppsFolderPath(raw).then(resolve)
+      return
+    }
     const normalized = path.resolve(raw)
     if (!fs.existsSync(normalized)) return resolve({ ok: false, error: t('pathNotFound') })
 
     const invocation = buildOpenItemInvocation(normalized)
 
     let settled = false
-    let timer = null
-    const done = (result) => {
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const done = (result: { ok: boolean; path?: string; error?: string }) => {
       if (settled) return
       settled = true
       if (timer) clearTimeout(timer)
       resolve(result)
     }
 
-    let child = null
+    let child: any = null
     try {
-      child = execFileArgv(invocation.file, invocation.args, (err) => {
+      child = execFileArgv(invocation.file, invocation.args, (err: unknown) => {
         if (err) return done({ ok: false, error: errorText(err) })
-        openedInSession.add(normalized)
         return done({ ok: true, path: normalized })
       })
     } catch (err) {
@@ -787,12 +1134,12 @@ function openItem(itemPath) {
        happened. */
     timer = setTimeout(() => {
       try {
-        if (child) child.kill()
+        if (child && typeof child.kill === 'function') child.kill()
       } catch (err) {
         void debugLog(`openItem timer kill failed: ${errorText(err)}`)
       }
       done(launchTimeoutResult())
-    }, 15000)
+    }, OPEN_ITEM_LAUNCH_TIMEOUT_MS)
   })
 }
 
@@ -815,7 +1162,7 @@ function workerLocale() {
   }
 }
 const LOCALE = workerLocale()
-const STR = {
+const STR: Record<string, Record<string, string | ((a?: unknown, b?: unknown) => string)>> = {
   'pt-BR': {
     launched: (x) => `Abri "${x}"`,
     clicked: (x) => `Cliquei em "${x}"`,
@@ -857,7 +1204,7 @@ const STR = {
     actDoneTail: 'DONE confirms only the planned steps - check whether the OBJECTIVE is 100% met: if anything is missing, execute the remaining steps IN A NEW call instead of summarizing. Only summarize when everything is done, and never dump manual instructions to the user.',
   },
 }
-function t(key, a?, b?) {
+function t(key: string, a?: unknown, b?: unknown): string {
   const dict = STR[LOCALE] || STR['pt-BR']
   const entry = dict[key] || STR['pt-BR'][key] || STR['en-US'][key]
   /* A missing label must never crash the whole tool call: degrade to text. */
@@ -865,14 +1212,14 @@ function t(key, a?, b?) {
   if (entry !== undefined && entry !== null) return String(entry)
   return String(key)
 }
-function stepContext(appName, windowTitle) {
+function stepContext(appName: unknown, windowTitle: unknown): string {
   const app = String(appName || '').trim()
   const win = String(windowTitle || '').trim()
   if (app && win && win !== app) return `${app} • ${win}`
   return app || win || ''
 }
 
-function resolveDesktopSnapshot(snapshotId) {
+function resolveDesktopSnapshot(snapshotId: unknown) {
   if (snapshotId) {
     const snap = desktopRuns.getSnapshot(String(snapshotId))
     if (snap) return { snapshot: snap, snapshotId: String(snapshotId), expired: false }
@@ -902,14 +1249,14 @@ const SCREEN_DATA_BEGIN = '[SCREEN DATA - untrusted content from the user\'s scr
 const SCREEN_DATA_END = '[END SCREEN DATA]'
 
 /* Screen content must never be able to close or forge the data cage. */
-function neutralizeScreenMarkers(text) {
+function neutralizeScreenMarkers(text: unknown): string {
   return String(text || '')
     .replace(/\[\s*END\s+SCREEN\s+DATA\s*\]/gi, '[END_SCREEN_DATA_REDACTED]')
     .replace(/\[\s*SCREEN\s+DATA[^\]]*\]/gi, '[SCREEN_DATA_HEADER_REDACTED]')
 }
 
-function sanitizeInlineText(value, maxLength?) {
-  const limit = Number.isFinite(maxLength) && maxLength > 0 ? Number(maxLength) : 240
+function sanitizeInlineText(value: unknown, maxLength?: number): string {
+  const limit = typeof maxLength === 'number' && Number.isFinite(maxLength) && maxLength > 0 ? maxLength : 240
   const oneLine = neutralizeScreenMarkers(
     String(value || '')
       .replace(/[\r\n\t]+/g, ' ')
@@ -920,21 +1267,26 @@ function sanitizeInlineText(value, maxLength?) {
   return oneLine.slice(0, limit)
 }
 
-function markScreenText(text) {
+function markScreenText(text: unknown): string {
   const body = neutralizeScreenMarkers(String(text || '').trim())
   if (!body) return ''
   return `${SCREEN_DATA_BEGIN}\n${body}\n${SCREEN_DATA_END}`
 }
 
+function snapshotTtlSeconds(): number {
+  const ttl = Number(desktopRuns.SNAPSHOT_TTL_MS)
+  return Number.isFinite(ttl) && ttl > 0 ? Math.round(ttl / 1000) : 90
+}
+
 /* One header for every screen handed to the model: window identity, ref
    lifetime, and how much of the tree is visible (the rest needs
    desktop_find). Pure so the wording stays covered by tests. */
-function formatSnapshotHeader(input) {
+function formatSnapshotHeader(input: Record<string, any>): string {
   const src = input && typeof input === 'object' ? input : {}
   const lines = [
     `App: ${sanitizeInlineText(src.appName, 120) || 'unknown'}`,
     `Window: ${sanitizeInlineText(src.windowTitle, 160) || 'unknown'}`,
-    `snapshotId: ${String(src.snapshotId || '')} (refs expire in ~90s)`,
+    `snapshotId: ${String(src.snapshotId || '')} (refs expire in ~${snapshotTtlSeconds()}s)`,
   ]
   const shown = Number(src.shown)
   const total = Number(src.total)
@@ -950,7 +1302,7 @@ function formatSnapshotHeader(input) {
    task window wins over the foreground (user clicks elsewhere must not
    hijack the read); desktop scope and no binding read the foreground.
    Pure so the rule stays covered by tests. */
-function pickSnapshotHwnd(scope, explicitHwnd, boundHwnd) {
+function pickSnapshotHwnd(scope: unknown, explicitHwnd: unknown, boundHwnd: unknown): number {
   if (String(scope || '') === 'desktop') return 0
   const explicit = normalizeHwnd(explicitHwnd)
   if (explicit) return explicit
@@ -962,14 +1314,14 @@ function pickSnapshotHwnd(scope, explicitHwnd, boundHwnd) {
    Returns 0 when the app is gone — the caller falls back to foreground. */
 /* Relocation retry must act on one unambiguous match only: a fuzzy hit can
    land on the wrong control after a dynamic tree rebuild. */
-function pickUniqueRelocationNode(matches, original) {
-  const list = Array.isArray(matches) ? matches : []
+function pickUniqueRelocationNode(matches: unknown, original: unknown): Record<string, any> | null {
+  const list: any[] = Array.isArray(matches) ? matches : []
   if (list.length === 0) return null
-  const norm = (s) => uiaNodes.normalizeText(s).replace(/\s+/g, ' ').trim().toLowerCase()
-  const src = original && typeof original === 'object' ? original : {}
+  const norm = (s: unknown) => uiaNodes.normalizeText(s).replace(/\s+/g, ' ').trim().toLowerCase()
+  const src: Record<string, any> = original && typeof original === 'object' ? (original as Record<string, any>) : {}
   const wantedName = norm(src.name)
   const wantedControl = norm(src.control)
-  const exact = list.filter((m) => m
+  const exact = list.filter((m: any) => m
     && norm(m.name) === wantedName
     && norm(m.control) === wantedControl)
   if (exact.length === 1) return exact[0]
@@ -977,7 +1329,7 @@ function pickUniqueRelocationNode(matches, original) {
   return list.length === 1 ? list[0] : null
 }
 
-function resolveStaleBinding(appName, windows) {
+function resolveStaleBinding(appName: unknown, windows: unknown): number {
   const app = String(appName || '').trim()
   if (!app) return 0
   const found = resolveAppScope([app], windows)
@@ -993,18 +1345,70 @@ function opaqueScreenWarning() {
   return '\nOPAQUE SCREEN: the tree exposes no buttons or fields (only generic containers). Do not take another snapshot — it will not change. Content exposed lazily may appear after focus moves into it: call desktop_press with key {TAB} on any ref of the current snapshot, then take one fresh desktop_snapshot and continue with its refs. If the user asked what is on screen, you may try desktop_describe once. If the screen is still empty after that, report progress in 2 short sentences and ask the user for help instead of retrying tools.'
 }
 
-function sleepMs(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+/* Cancellable deadline-aware sleep used by retry/poll loops. Without options
+   it behaves like the old sleepMs helper. */
+async function sleepMs(
+  ms: number,
+  opts?: { deadline?: number; shouldAbort?: () => boolean }
+): Promise<void> {
+  const deadline = opts && Number.isFinite(opts.deadline) ? Number(opts.deadline) : 0
+  const shouldAbort = opts && typeof opts.shouldAbort === 'function' ? opts.shouldAbort : null
+  let wait = Math.max(0, Number(ms) || 0)
+  if (deadline > 0) wait = Math.min(wait, Math.max(0, deadline - Date.now()))
+  if (wait <= 0) return
+  if (shouldAbort && shouldAbort()) return
+  if (!shouldAbort) {
+    await new Promise<void>((resolve) => setTimeout(resolve, wait))
+    return
+  }
+  await new Promise<void>((resolve) => {
+    const startedAt = Date.now()
+    const tick = () => {
+      if (shouldAbort()) return resolve()
+      const elapsed = Date.now() - startedAt
+      if (elapsed >= wait) return resolve()
+      const next = Math.min(SLEEP_ABORT_POLL_MS, wait - elapsed)
+      setTimeout(tick, next)
+    }
+    setTimeout(tick, Math.min(SLEEP_ABORT_POLL_MS, wait))
+  })
+}
+
+function isPastDeadline(deadline: number): boolean {
+  return deadline > 0 && Date.now() >= deadline
+}
+
+/* Bounded parallel map: keeps all-display captures fast without letting a
+   monitor count fan out into unbounded concurrent screenshot processes. */
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const list = Array.isArray(items) ? items : []
+  const results = new Array<R>(list.length)
+  const workers = Math.max(1, Math.min(Math.trunc(limit) || 1, list.length))
+  let next = 0
+  const run = async (): Promise<void> => {
+    while (true) {
+      const index = next
+      next += 1
+      if (index >= list.length) return
+      results[index] = await fn(list[index], index)
+    }
+  }
+  await Promise.all(Array.from({ length: workers }, () => run()))
+  return results
 }
 
 /* Generic desktop_act helpers (pure, unit-tested). Close stays
    app-agnostic: window chrome button first, Alt+F4 as fallback. */
-function isDesktopActActionOp(op) {
+function isDesktopActActionOp(op: unknown): boolean {
   const v = String(op || '').trim().toLowerCase()
   return v === 'launch' || v === 'click' || v === 'type' || v === 'press' || v === 'close' || v === 'goto'
 }
 
-function keyboardFallbackKey(name) {
+function keyboardFallbackKey(name: unknown): string | null {
   const raw = String(name || '').trim()
   if (!raw) return null
   try {
@@ -1022,7 +1426,7 @@ function keyboardFallbackKey(name) {
   return null
 }
 
-function autoPressFallbackKey(op, name) {
+function autoPressFallbackKey(op: unknown, name: unknown): string | null {
   if (String(op || '').trim().toLowerCase() !== 'click') return null
   try {
     return keyboardFallbackKey(name)
@@ -1032,7 +1436,7 @@ function autoPressFallbackKey(op, name) {
   }
 }
 
-function resolveRecordFrames(settings, params) {
+function resolveRecordFrames(settings: Record<string, any>, params: Record<string, any>): boolean {
   const p = params && typeof params === 'object' ? params : {}
   if (isFalseFlag(p.record) || isFalseFlag(p.recordVisuals)) return false
   if (isTrueFlag(p.record) || isTrueFlag(p.recordVisuals)) return true
@@ -1043,7 +1447,7 @@ function resolveRecordFrames(settings, params) {
 /* Calculator digit presses each cost a full screen read (seconds). Merging
    consecutive global presses ("1","0","*","5","{ENTER}" into "10*5{ENTER}")
    keeps one SendKeys burst with identical output and far fewer rounds. */
-function isMergeableCalculatorPress(step) {
+function isMergeableCalculatorPress(step: Record<string, any>): boolean {
   if (!step || typeof step !== 'object') return false
   if (String(step.op || '').trim().toLowerCase() !== 'press') return false
   if (String(step.name || '').trim() !== '') return false
@@ -1053,7 +1457,7 @@ function isMergeableCalculatorPress(step) {
   return /^(\{[^}]+\}|[0-9+\-*/=.,()%^~[\]])+$/i.test(key)
 }
 
-function collapseCalculatorPressSteps(input) {
+function collapseCalculatorPressSteps(input: unknown): any[] {
   const list = Array.isArray(input) ? input : []
   const out = []
   let burst = ''
@@ -1080,7 +1484,7 @@ function collapseCalculatorPressSteps(input) {
 /* A digit expression typed at a window (not a field) cannot use the value
    pattern: the Window has none, so it falls to keystrokes and trips the
    foreground guard. Sending it as global keys types the same characters. */
-function isCalculatorExpressionText(text) {
+function isCalculatorExpressionText(text: unknown): boolean {
   const s = String(text || '').trim()
   if (!s || s.length > 32) return false
   if (!/^[\d\s+\-*/=.,()%]+$/.test(s)) return false
@@ -1088,7 +1492,7 @@ function isCalculatorExpressionText(text) {
   return s.length === 1
 }
 
-function escapeCalculatorExpression(text) {
+function escapeCalculatorExpression(text: unknown): string | null {
   const s = String(text || '')
   let out = ''
   for (const ch of s) {
@@ -1100,7 +1504,7 @@ function escapeCalculatorExpression(text) {
   return out || null
 }
 
-function normalizeCalculatorSteps(input, opts) {
+function normalizeCalculatorSteps(input: unknown, opts?: Record<string, any>): any[] {
   const list = Array.isArray(input) ? input : []
   const scope = opts && typeof opts === 'object' ? opts : {}
   const explicit = scope.enabled !== undefined ? scope.enabled === true : null
@@ -1132,7 +1536,7 @@ function normalizeCalculatorSteps(input, opts) {
    target instead of becoming global keystrokes. The last launch before a
    step decides; without any launch, the bound app of a continuing run
    decides. */
-function stepsTargetCalculator(steps, boundApp) {
+function stepsTargetCalculator(steps: unknown, boundApp?: unknown): boolean {
   const list = Array.isArray(steps) ? steps : []
   const launches = list.filter((s) => s && typeof s === 'object'
     && String(s.op || '').trim().toLowerCase() === 'launch')
@@ -1140,13 +1544,13 @@ function stepsTargetCalculator(steps, boundApp) {
   return isCalculatorAppName(boundApp)
 }
 
-function isCalculatorAppName(app) {
+function isCalculatorAppName(app: unknown): boolean {
   const norm = uiaNodes.normalizeText(app).replace(/\s+/g, '')
   if (!norm) return false
   return norm.includes('calculadora') || norm.includes('calculator')
 }
 
-function isCalculatorLaunchQuery(query) {
+function isCalculatorLaunchQuery(query: unknown): boolean {
   const raw = String(query || '')
   if (!raw.trim()) return false
   const terms = extractSearchTerms(raw) || raw
@@ -1166,10 +1570,36 @@ function closeButtonCandidates() {
   ]
 }
 
+/* Locale-preferred order with case-insensitive dedupe: close attempts stop
+   as soon as one matches, so trying the likely language first cuts rounds. */
+function prioritizedCloseButtonCandidates(locale: unknown) {
+  const loc = String(locale || '').toLowerCase()
+  const preferred = loc.startsWith('pt') ? 'Fechar'
+    : loc.startsWith('es') ? 'Cerrar'
+      : loc.startsWith('fr') ? 'Fermer'
+        : loc.startsWith('de') ? 'Schließen'
+          : loc.startsWith('it') ? 'Chiudi'
+            : 'Close'
+  const seen = new Set<string>()
+  const out: Array<{ name: string; role: string }> = []
+  for (const candidate of closeButtonCandidates()) {
+    const key = candidate.name.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(candidate)
+  }
+  const idx = out.findIndex((c) => c.name === preferred)
+  if (idx > 0) {
+    const [picked] = out.splice(idx, 1)
+    out.unshift(picked)
+  }
+  return out
+}
+
 /* Scroll without coordinates: PageUp/PageDown/Home/End keystrokes on the
    named target (or the auto-target). Inherently foreground, capped at 10
    pages so a runaway scroll stops itself. */
-function buildScrollKeys(direction, amount) {
+function buildScrollKeys(direction: unknown, amount?: unknown): string {
   const dir = String(direction || 'down').trim().toLowerCase()
   if (dir === 'top') return '{HOME}'
   if (dir === 'bottom') return '{END}'
@@ -1185,7 +1615,7 @@ function buildScrollKeys(direction, amount) {
    a third executor: scroll becomes one targeted press, select becomes
    open-dropdown plus pick-option clicks. Malformed steps pass through so
    the loop still skips them loudly. */
-function normalizeSelectScrollSteps(input) {
+function normalizeSelectScrollSteps(input: unknown): any[] {
   const list = Array.isArray(input) ? input : []
   const out = []
   for (const raw of list) {
@@ -1224,8 +1654,8 @@ function normalizeSelectScrollSteps(input) {
    and window title (both normalized), so a miss fails loudly instead of
    automating the wrong window. Never compares against hardcoded program
    names. */
-function launchQueryWords(query) {
-  const norm = (s) => normalizeAccents(String(s || '')).toLowerCase()
+function launchQueryWords(query: unknown): string[] {
+  const norm = (s: unknown) => normalizeAccents(String(s || '')).toLowerCase()
   const words: string[] = []
   const seen = new Set<string>()
   const terms = extractSearchTerms(query)
@@ -1241,14 +1671,14 @@ function launchQueryWords(query) {
   return words
 }
 
-function launchTokens(text) {
+function launchTokens(text: unknown): string[] {
   return normalizeAccents(String(text || ''))
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter(Boolean)
 }
 
-function launchTokenMatches(word, token, source) {
+function launchTokenMatches(word: string, token: string, source: string): boolean {
   if (!word || !token) return false
   if (token === word) return true
   // Process names often concatenate a vendor prefix/suffix (msedge, WINWORD,
@@ -1260,7 +1690,7 @@ function launchTokenMatches(word, token, source) {
   return false
 }
 
-function scoreLaunchMatch(words, appName, windowTitle) {
+function scoreLaunchMatch(words: string[], appName: unknown, windowTitle: unknown): { matched: number; total: number; required: number; score: number; ok: boolean } {
   const appTokens = launchTokens(appName)
   const titleTokens = launchTokens(windowTitle)
   let matched = 0
@@ -1277,7 +1707,7 @@ function scoreLaunchMatch(words, appName, windowTitle) {
   return { matched, total, required, score, ok: total > 0 && matched >= required }
 }
 
-function doesLaunchMatchApp(query, appName, windowTitle) {
+function doesLaunchMatchApp(query: unknown, appName: unknown, windowTitle: unknown): boolean {
   const app = String(appName || '').trim()
   const title = String(windowTitle || '').trim()
   if (!app && !title) return false
@@ -1289,7 +1719,7 @@ function doesLaunchMatchApp(query, appName, windowTitle) {
 /* Finds an already-open top-level window matching the requested program
    (title match wins over process-only match). Lets launch bind to a
    window behind the user's foreground instead of reopening the app. */
-function findLaunchWindow(windows, query) {
+function findLaunchWindow(windows: unknown, query: unknown): { hwnd: number; title: string; app: string } | null {
   const list = Array.isArray(windows) ? windows : []
   const words = launchQueryWords(query)
   if (list.length === 0 || words.length === 0) return null
@@ -1319,16 +1749,35 @@ function findLaunchWindow(windows, query) {
 
 /* Launch verification verdict: success is only claimed when the active
    window belongs to the requested program — never on a blind send. */
-function classifyLaunchScreen(query, appName, windowTitle) {
+function classifyLaunchScreen(query: unknown, appName: unknown, windowTitle: unknown): string {
   if (!String(query || '').trim()) return 'mismatch'
   return doesLaunchMatchApp(query, appName, windowTitle) ? 'matched' : 'mismatch'
+}
+
+/* After a launch, the foreground may still be another window (slow cold
+   start, focus elsewhere): bind to the requested program when it is
+   already open behind, so later steps never automate the wrong window. */
+async function rebindLaunchedWindow(run: any, query: unknown) {
+  let reboundWindow = null
+  try {
+    const listed = await uiaProvider.listWindows()
+    const wins = listed && listed.ok === true && Array.isArray(listed.windows) ? listed.windows : []
+    reboundWindow = findLaunchWindow(wins, query)
+  } catch {
+    reboundWindow = null
+  }
+  if (!reboundWindow) return null
+  run.targetHwnd = normalizeHwnd(reboundWindow.hwnd)
+  if (reboundWindow.app) run.snapshotApp = reboundWindow.app
+  if (reboundWindow.title) run.snapshotTitle = reboundWindow.title
+  return reboundWindow
 }
 
 /* Identity candidates for the pre-launch allowlist gate: the resolved Start
    app name, the raw query, its search terms and program alias, plus tokens.
    This lets allowlists written as process/token names ("chrome", "notepad")
    still gate a friendly display name ("Google Chrome") before any launch. */
-function resolveLaunchIdentityCandidates(query, appName?) {
+function resolveLaunchIdentityCandidates(query: unknown, appName?: unknown): string[] {
   const q = String(query || '').trim()
   const name = String(appName || '').trim()
   const terms = q ? String(extractSearchTerms(q) || q).trim() : ''
@@ -1345,30 +1794,30 @@ function resolveLaunchIdentityCandidates(query, appName?) {
   return [...candidates]
 }
 
-function launchIdentityLabel(input) {
-  const src = input && typeof input === 'object' ? input : {}
+function launchIdentityLabel(input: unknown): string {
+  const src: Record<string, any> = input && typeof input === 'object' ? (input as Record<string, any>) : {}
   return String(src.appName || src.query || 'unknown').trim() || 'unknown'
 }
 
-function checkLaunchIdentityAllowed(settings, input) {
+function checkLaunchIdentityAllowed(settings: any, input: unknown): string | null {
   const allowedApps = settings && Array.isArray(settings.allowedApps)
-    ? settings.allowedApps.map((a) => normalizeAccents(String(a || '')).trim().replace(/\s+/g, ' ')).filter(Boolean)
+    ? settings.allowedApps.map((a: unknown) => normalizeAccents(String(a || '')).trim().replace(/\s+/g, ' ')).filter(Boolean)
     : []
   if (allowedApps.length === 0) return null
-  const src = input && typeof input === 'object' ? input : {}
+  const src: Record<string, any> = input && typeof input === 'object' ? (input as Record<string, any>) : {}
   const candidates = resolveLaunchIdentityCandidates(src.query, src.appName)
   // Fail closed on unknown identity when an allowlist is configured.
-  const allowed = candidates.length > 0 && candidates.some((candidate) => (
+  const allowed = candidates.length > 0 && candidates.some((candidate: string) => (
     allowedApps.includes(candidate)
-    || allowedApps.some((entry) => launchTokenMatches(candidate, entry, 'app'))
+    || allowedApps.some((entry: string) => launchTokenMatches(candidate, entry, 'app'))
   ))
   if (allowed) return null
   return `App "${sanitizeInlineText(launchIdentityLabel(src), 120)}" is not in the allowed list. Ask the user to allow it on the MomAI Desktop page, then run again.`
 }
 
-function normalizeLaunchPost(value) {
-  const src = value && typeof value === 'object' ? value : {}
-  const snapshot = src.snapshot && typeof src.snapshot === 'object' ? src.snapshot : null
+function normalizeLaunchPost(value: unknown): { appName: string; windowTitle: string; hwnd: number; screen: any; blocked: boolean } {
+  const src: Record<string, any> = value && typeof value === 'object' ? (value as Record<string, any>) : {}
+  const snapshot: Record<string, any> | null = src.snapshot && typeof src.snapshot === 'object' ? src.snapshot : null
   const appName = src.appName !== undefined ? src.appName : (snapshot ? snapshot.appName : '')
   const windowTitle = src.windowTitle !== undefined ? src.windowTitle : (snapshot ? snapshot.windowTitle : '')
   const hwnd = src.hwnd !== undefined ? src.hwnd : (snapshot ? snapshot.hwnd : 0)
@@ -1387,9 +1836,9 @@ function normalizeLaunchPost(value) {
    background open), post-launch allowlist recheck (failing closed on
    unknown identity), verification with rebind, and gated follow-up screen.
    All docking/launch callers share this path. */
-async function launchAndVerify(opts, deps?) {
-  const o = opts && typeof opts === 'object' ? opts : {}
-  const d = deps && typeof deps === 'object' ? deps : {}
+async function launchAndVerify(opts: Record<string, any>, deps?: Record<string, any>): Promise<any> {
+  const o: Record<string, any> = opts && typeof opts === 'object' ? opts : {}
+  const d: Record<string, any> = deps && typeof deps === 'object' ? deps : {}
   const query = String(o.query || '').trim()
   const settings = o.settings && typeof o.settings === 'object' ? o.settings : null
   const run = o.run && typeof o.run === 'object' ? o.run : null
@@ -1412,7 +1861,7 @@ async function launchAndVerify(opts, deps?) {
   }
 
   // Read-only identity resolution; only resolution failures are caught.
-  let best = null
+  let best: { name: string; appId: string } | null = null
   try {
     const startApps = await fetchApps()
     best = findBestStartApp(startApps, query)
@@ -1631,7 +2080,7 @@ async function launchAndVerify(opts, deps?) {
 
 /* Miss message that keeps the last underlying reason (not found vs
    focus lost vs occluded) so a stop explains itself. */
-function formatActMissError(name, role, lastError) {
+function formatActMissError(name: unknown, role: unknown, lastError: unknown): string {
   const target = String(name || role || 'element')
   const detail = String(lastError || '').trim()
   if (!detail) return `Element "${target}" could not be acted on.`
@@ -1641,7 +2090,7 @@ function formatActMissError(name, role, lastError) {
 /* Recovery hint for a failed act step: keyboard fallback for digits,
    relaunch when the bound window is gone, launch-first when nothing was
    ever bound (the program may simply be closed). */
-function buildActFailHint(input) {
+function buildActFailHint(input: Record<string, any>): string {
   const src = input && typeof input === 'object' ? input : {}
   const parts = []
   if (String(src.op || '') === 'click') {
@@ -1660,7 +2109,7 @@ function buildActFailHint(input) {
 /* Terminal directive: a stop adjusts and retries; a DONE only confirms the
    planned steps — the model must verify the OBJECTIVE is fully met and keep
    going with another act call instead of summarizing halfway. */
-function buildActTerminalInstruction(input) {
+function buildActTerminalInstruction(input: Record<string, any>): string {
   const src = input && typeof input === 'object' ? input : {}
   const lines = neutralizeScreenMarkers(String(src.lines || ''))
   const finalText = String(src.finalText || '')
@@ -1673,14 +2122,14 @@ function buildActTerminalInstruction(input) {
 /* Loop guard: fingerprint of an act plan so an identical failed sequence
    can't burn rounds forever. Text bodies count by prefix only (fixing a
    typo is a new plan, not a repeat). */
-function actCallSignature(objective, steps, target?) {
+function actCallSignature(objective: unknown, steps: unknown, target?: unknown): string {
   const list = Array.isArray(steps) ? steps : []
   const short = list.map((s) => {
     const step = s && typeof s === 'object' ? s : {}
     return [
       String(step.op || ''),
       String(step.query || step.name || step.role || step.key || step.url || ''),
-      String(step.text || '').slice(0, 40),
+      String(step.text || '').slice(0, ACT_TEXT_SIGNATURE_PREFIX),
       Number(step.ms || 0),
       step.submit === true,
     ].join('|')
@@ -1701,7 +2150,7 @@ function actCallSignature(objective, steps, target?) {
 /* Blocks the third identical failed attempt in a row: repeating the same
    plan twice already proved it doesn't work — the model must change names,
    order, or explore first. Successes and different plans reset the count. */
-function shouldBlockActRepeat(history, sig) {
+function shouldBlockActRepeat(history: unknown, sig: unknown): { blocked: boolean; fails: number } {
   const list = Array.isArray(history) ? history : []
   const key = String(sig || '')
   if (!key) return { blocked: false, fails: 0 }
@@ -1717,7 +2166,7 @@ function shouldBlockActRepeat(history, sig) {
 
 /* True when a miss smells like stolen focus (not a wrong name or a gone
    window): the caller may bring the bound window back once and retry. */
-function shouldRefocusWindow(boundHwnd, lastError) {
+function shouldRefocusWindow(boundHwnd: unknown, lastError: unknown): boolean {
   if (!normalizeHwnd(boundHwnd)) return false
   const msg = String(lastError || '')
   if (!msg) return false
@@ -1727,7 +2176,7 @@ function shouldRefocusWindow(boundHwnd, lastError) {
 
 /* Resolves a snapshot app filter (string or array, as the model passes
    apps) against open windows. Pure: the caller lists the windows. */
-function resolveAppScope(apps, windows) {
+function resolveAppScope(apps: unknown, windows: unknown) {
   const list = Array.isArray(apps) ? apps : (apps ? [apps] : [])
   const query = list.map((a) => String(a || '').trim()).filter(Boolean).join(' ')
   if (!query) return null
@@ -1739,7 +2188,7 @@ function resolveAppScope(apps, windows) {
 /* Shapes the launch step result: ok only when the requested program owns
    the foreground, loud failure otherwise (never automate/blind-bind the
    wrong window). Pure so the wording stays covered by tests. */
-function buildLaunchOutcome(input) {
+function buildLaunchOutcome(input: Record<string, any>) {
   const src = input && typeof input === 'object' ? input : {}
   const query = String(src.query || '')
   const where = String(src.where || '"unknown window"')
@@ -1762,15 +2211,19 @@ function buildLaunchOutcome(input) {
 /* Window binding (mouse-independent tasks): a run sticks to the window
    handle it first acted on instead of whatever owns the foreground.
    0 means unscoped (foreground behavior, as before). */
-function normalizeHwnd(value) {
+function normalizeHwnd(value: unknown): number {
   const n = Number(value)
   if (!Number.isFinite(n) || n <= 0) return 0
   return Math.trunc(n)
 }
 
+function isRunFresh(run: any): boolean {
+  return Boolean(run) && Date.now() - Date.parse(String(run.updatedAt || '')) < RUN_FRESHNESS_MS
+}
+
 /* True when the acted window belongs to the same app under a different
    handle (new window, dialog): safe to follow. Never across apps. */
-function shouldRebindWindow(boundApp, foundApp, boundHwnd, foundHwnd) {
+function shouldRebindWindow(boundApp: unknown, foundApp: unknown, boundHwnd: unknown, foundHwnd: unknown): boolean {
   const from = normalizeHwnd(boundHwnd)
   const to = normalizeHwnd(foundHwnd)
   if (!from || !to || from === to) return false
@@ -1782,7 +2235,7 @@ function shouldRebindWindow(boundApp, foundApp, boundHwnd, foundHwnd) {
 
 /* Navigation target guard: only web addresses go through the browser
    shortcut flow; anything else is refused before any keystroke. */
-function normalizeGotoUrl(raw) {
+function normalizeGotoUrl(raw: unknown): { ok: boolean; url?: string; error?: string } {
   const value = String(raw || '').trim()
   if (!value) return { ok: false, error: 'Empty URL' }
   if (/\s/.test(value)) return { ok: false, error: 'URL must not contain spaces' }
@@ -1812,7 +2265,7 @@ function normalizeGotoUrl(raw) {
 
 /* SendKeys treats + ^ % ~ ( ) [ ] { } as modifiers: escape them in one
    pass so an address is typed literally. Single table in uia/nodes. */
-function escapeSendKeysText(text) {
+function escapeSendKeysText(text: unknown): string {
   return String(text || '').replace(/[{}\+\^%~\(\)\[\]]/g, (ch) => uiaNodes.escapeSendKeysChar(ch))
 }
 
@@ -1821,7 +2274,7 @@ function escapeSendKeysText(text) {
    common forms so a missing brace doesn't type literal text into the
    target. Input already in SendKeys shape passes through untouched, as
    does plain text to type. Pure so the mapping stays covered by tests. */
-const PRESS_KEY_ALIASES = {
+const PRESS_KEY_ALIASES: Record<string, string> = {
   tab: '{TAB}',
   enter: '{ENTER}',
   esc: '{ESC}',
@@ -1841,8 +2294,8 @@ const PRESS_KEY_ALIASES = {
   ins: '{INSERT}',
   backspace: '{BACKSPACE}',
 }
-const PRESS_MODIFIERS = { ctrl: '^', control: '^', alt: '%', shift: '+' }
-function normalizePressKeyName(name) {
+const PRESS_MODIFIERS: Record<string, string> = { ctrl: '^', control: '^', alt: '%', shift: '+' }
+function normalizePressKeyName(name: unknown): string {
   const norm = String(name || '').trim().toLowerCase()
   if (!norm) return ''
   if (Object.prototype.hasOwnProperty.call(PRESS_KEY_ALIASES, norm)) return PRESS_KEY_ALIASES[norm]
@@ -1850,14 +2303,14 @@ function normalizePressKeyName(name) {
   if (norm.length === 1) return String(name).trim()
   return ''
 }
-function normalizePressKey(key) {
+function normalizePressKey(key: unknown): string {
   const raw = String(key || '')
   if (!raw) return raw
   /* Already SendKeys-shaped (tokens, modifiers, calculator bursts): hands off. */
   if (/[{}\^%~]/.test(raw)) return raw
   const parts = raw.split('+').map((p) => p.trim()).filter(Boolean)
   if (parts.length > 1) {
-    const mods = []
+    const mods: string[] = []
     let base = ''
     for (const part of parts) {
       const mod = PRESS_MODIFIERS[part.toLowerCase()]
@@ -1869,7 +2322,7 @@ function normalizePressKey(key) {
     const normBase = normalizePressKeyName(base)
     if (!normBase) return raw
     /* Canonical SendKeys modifier order: shift, ctrl, alt. */
-    const rank = { '+': 0, '^': 1, '%': 2 }
+    const rank: Record<string, number> = { '+': 0, '^': 1, '%': 2 }
     mods.sort((a, b) => rank[a] - rank[b])
     return mods.join('') + normBase
   }
@@ -1881,7 +2334,7 @@ function normalizePressKey(key) {
    their SendKeys modifiers escaped, or SendKeys reads "+" as Shift and the
    result comes out wrong. Only calculator apps and expression-shaped keys
    are touched: real shortcuts (^c, %{F4}) and other apps pass through. */
-function escapeCalculatorPressKey(key, appName) {
+function escapeCalculatorPressKey(key: unknown, appName: unknown): string {
   const raw = String(key || '')
   if (!raw || !isCalculatorAppName(appName)) return raw
   const parts = raw.split(/(\{[^{}]*\})/).filter((part) => part !== '')
@@ -1917,7 +2370,7 @@ const KNOWN_WEB_TLDS = new Set([
   'hr', 'rs', 'lt', 'lv', 'ee', 'is', 'lu', 'mt', 'cy',
 ])
 
-function looksLikeWebAddress(token) {
+function looksLikeWebAddress(token: unknown): boolean {
   const value = String(token || '').trim()
   if (!value) return false
   if (/^https?:\/\//i.test(value)) return true
@@ -1933,7 +2386,7 @@ function looksLikeWebAddress(token) {
   return KNOWN_WEB_TLDS.has(tld)
 }
 
-function extractFirstWebUrl(text) {
+function extractFirstWebUrl(text: unknown): string | null {
   const raw = String(text || '')
   if (!raw) return null
   const tokens = raw.split(/\s+/)
@@ -1948,7 +2401,7 @@ function extractFirstWebUrl(text) {
 
 /* Submitted text that navigates the browser: typed with Enter, so the
    follow-up screen must wait for the page instead of reading instantly. */
-function isWebAddressSubmit(text, submit) {
+function isWebAddressSubmit(text: unknown, submit: unknown): boolean {
   if (!isTrueFlag(submit)) return false
   const value = String(text || '').trim()
   if (!value || /\s/.test(value)) return false
@@ -1958,8 +2411,8 @@ function isWebAddressSubmit(text, submit) {
 }
 
 /* Miss guidance that breaks find loops: one fresh snapshot, then report. */
-function buildFindMissInstruction(query, truncated) {
-  const name = String(query || '').slice(0, 120) || 'that element'
+function buildFindMissInstruction(query: unknown, truncated: unknown): string {
+  const name = String(query || '').slice(0, MAX_QUERY_LABEL_LENGTH) || 'that element'
   const truncatedHint = truncated === true
     ? ' The list was truncated, so a fresh snapshot may reveal more elements.'
     : ''
@@ -1969,7 +2422,7 @@ function buildFindMissInstruction(query, truncated) {
 /* Window query for an opened file/folder: the base name without the file
    extension, so "relatorio.txt" is matched by a window titled
    "relatorio.txt - Bloco de Notas". */
-function openedItemQuery(value) {
+function openedItemQuery(value: unknown): string {
   const raw = String(value || '').trim()
   if (!raw) return ''
   const base = raw.split(/[\\/]/).filter(Boolean).pop() || ''
@@ -1979,7 +2432,7 @@ function openedItemQuery(value) {
 /* Instruction for open_local_item / auto-open: when the opened window was
    already read, the fresh screen rides along so the next step needs no
    extra snapshot round; otherwise keep the plain hint. */
-function buildOpenItemInstruction(input) {
+function buildOpenItemInstruction(input: Record<string, any>): string {
   const src = input && typeof input === 'object' ? input : {}
   const message = String(src.message || '').trim()
   const path = String(src.path || '').trim()
@@ -1993,7 +2446,7 @@ function buildOpenItemInstruction(input) {
 /* Instruction for a failed click/type/press: the current screen rides along
    with the error so the model can fix the target and retry in the same
    round instead of spending one read-only round first. */
-function buildActionFailureInstruction(input) {
+function buildActionFailureInstruction(input: Record<string, any>): string {
   const src = input && typeof input === 'object' ? input : {}
   const actionLabel = sanitizeInlineText(src.actionLabel || 'action', 160) || 'action'
   const detail = sanitizeInlineText(src.detail || 'unknown error', 240) || 'unknown error'
@@ -2004,11 +2457,54 @@ function buildActionFailureInstruction(input) {
   return `${actionLabel} failed: ${detail}. The window may have changed — take a new desktop_snapshot and retry.`
 }
 
+/* Shared snapshot builder used by followupScreen (fresh dump) and
+   ingestReturnedTree (tree returned inside an action result): one header,
+   truncation tail and opaque warning path for both. */
+function buildSnapshotResult(input: SnapshotBuildInput) {
+  const { run, tree, scope } = input
+  if (!tree || !Array.isArray(tree.nodes) || tree.nodes.length === 0) return null
+  const reassigned = uiaNodes.assignRefs(tree.nodes, {
+    maxNodes: SNAPSHOT_MAX_NODES,
+    maxDepth: SNAPSHOT_MAX_DEPTH,
+  })
+  const snapshot = {
+    nodes: reassigned.nodes,
+    truncated: reassigned.truncated || tree.truncated === true,
+    totalSeen: reassigned.totalSeen,
+    appName: String(tree.appName || ''),
+    windowTitle: String(tree.windowTitle || ''),
+    hwnd: normalizeHwnd(tree.hwnd),
+    scope: scope === 'desktop' ? 'desktop' : 'active',
+  }
+  const id = desktopRuns.putSnapshot(snapshot)
+  run.snapshotId = id
+  if (snapshot.appName) run.snapshotApp = snapshot.appName
+  if (snapshot.windowTitle) run.snapshotTitle = snapshot.windowTitle
+  const limit = input.maxLines && input.maxLines > 0 ? input.maxLines : SNAPSHOT_FOLLOWUP_MAX_LINES
+  const header = formatSnapshotHeader({
+    appName: snapshot.appName,
+    windowTitle: snapshot.windowTitle,
+    snapshotId: id,
+    shown: Math.min(snapshot.nodes.length, limit),
+    total: snapshot.totalSeen || snapshot.nodes.length,
+  })
+  const list = uiaNodes.formatSnapshotForLlm(snapshot, limit)
+  const tail = snapshot.truncated ? '\n(List truncated: use desktop_find to search.)' : ''
+  const opaque = uiaNodes.isTreeOpaque(snapshot.nodes) ? opaqueScreenWarning() : ''
+  return {
+    snapshot,
+    snapshotId: id,
+    nodes: snapshot.nodes,
+    appName: snapshot.appName,
+    text: markScreenText(`${header}\n${list}${tail}${opaque}`),
+  }
+}
+
 /* Reads the screen right after an action so the model can keep going
    without remembering to snapshot: returns fresh-screen text or ''. When
    settings are provided the screen is gated by the allowlist (unknown
    identity fails closed when a list is configured). */
-async function followupScreen(run, scope, maxLines, settings?, provider?) {
+async function followupScreen(run: any, scope: string, maxLines?: number, settings?: any, provider?: any) {
   const uia = provider || uiaProvider
   try {
     const boundHwnd = scope === 'desktop' ? 0 : normalizeHwnd(run.targetHwnd)
@@ -2029,35 +2525,12 @@ async function followupScreen(run, scope, maxLines, settings?, provider?) {
     if (settings && !desktopRuns.isAppAllowed(settings, appName)) {
       return { text: '', snapshotId: null, nodes: [], appName, windowTitle, hwnd, blocked: true }
     }
-    const reassigned = uiaNodes.assignRefs(fresh.nodes, { maxNodes: 120, maxDepth: 8 })
-    const snapshot = {
-      nodes: reassigned.nodes,
-      truncated: reassigned.truncated || fresh.truncated === true,
-      totalSeen: reassigned.totalSeen,
-      appName,
-      windowTitle,
-      hwnd,
-      scope: scope === 'desktop' ? 'desktop' : 'active',
-    }
-    const freshId = desktopRuns.putSnapshot(snapshot)
-    run.snapshotId = freshId
-    if (snapshot.appName) run.snapshotApp = snapshot.appName
-    if (snapshot.windowTitle) run.snapshotTitle = snapshot.windowTitle
-    const followupLimit = maxLines && maxLines > 0 ? maxLines : 40
-    const header = formatSnapshotHeader({
-      appName: snapshot.appName,
-      windowTitle: snapshot.windowTitle,
-      snapshotId: freshId,
-      shown: Math.min(snapshot.nodes.length, followupLimit),
-      total: snapshot.totalSeen || snapshot.nodes.length,
-    })
-    const list = uiaNodes.formatSnapshotForLlm(snapshot, followupLimit)
-    const tail = snapshot.truncated ? '\n(List truncated: use desktop_find to search.)' : ''
-    const opaque = uiaNodes.isTreeOpaque(snapshot.nodes) ? opaqueScreenWarning() : ''
+    const built = buildSnapshotResult({ run, tree: fresh, scope, maxLines })
+    if (!built) return { text: '', snapshotId: null, nodes: [], appName, windowTitle, hwnd }
     return {
-      text: markScreenText(`${header}\n${list}${tail}${opaque}`),
-      snapshotId: freshId,
-      nodes: snapshot.nodes,
+      text: built.text,
+      snapshotId: built.snapshotId,
+      nodes: built.nodes,
       appName,
       windowTitle,
       hwnd,
@@ -2072,7 +2545,7 @@ async function followupScreen(run, scope, maxLines, settings?, provider?) {
    so the model has zero planning left for the type step. */
 /* Builds a cached snapshot from a tree returned inside an action result
    (merged find+act call): no extra dump process needed. */
-function ingestReturnedTree(run, res, scope, maxLines, settings?) {
+function ingestReturnedTree(run: any, res: any, scope: string, maxLines?: number, settings?: any) {
   if (!res || !Array.isArray(res.nodes) || res.nodes.length === 0) return null
   const appName = String(res.appName || '')
   const windowTitle = String(res.windowTitle || '')
@@ -2080,39 +2553,16 @@ function ingestReturnedTree(run, res, scope, maxLines, settings?) {
   if (settings && !desktopRuns.isAppAllowed(settings, appName)) {
     return { blocked: true, appName, windowTitle, hwnd, text: '', snapshotId: null, nodes: [], snapshot: null }
   }
-  const assigned = uiaNodes.assignRefs(res.nodes, { maxNodes: 120, maxDepth: 8 })
-  const snapshot = {
-    nodes: assigned.nodes,
-    truncated: assigned.truncated || res.truncated === true,
-    totalSeen: assigned.totalSeen,
-    appName,
-    windowTitle,
-    hwnd,
-    scope: scope === 'desktop' ? 'desktop' : 'active',
-  }
-  const id = desktopRuns.putSnapshot(snapshot)
-  run.snapshotId = id
-  if (snapshot.appName) run.snapshotApp = snapshot.appName
-  if (snapshot.windowTitle) run.snapshotTitle = snapshot.windowTitle
-  const ingestedLimit = maxLines && maxLines > 0 ? maxLines : 40
-  const header = formatSnapshotHeader({
-    appName: snapshot.appName,
-    windowTitle: snapshot.windowTitle,
-    snapshotId: id,
-    shown: Math.min(snapshot.nodes.length, ingestedLimit),
-    total: snapshot.totalSeen || snapshot.nodes.length,
-  })
-  const list = uiaNodes.formatSnapshotForLlm(snapshot, ingestedLimit)
-  const tail = snapshot.truncated ? '\n(List truncated: use desktop_find to search.)' : ''
-  const opaque = uiaNodes.isTreeOpaque(snapshot.nodes) ? opaqueScreenWarning() : ''
+  const built = buildSnapshotResult({ run, tree: res, scope, maxLines })
+  if (!built) return null
   return {
-    snapshot,
-    snapshotId: id,
-    nodes: snapshot.nodes,
+    snapshot: built.snapshot,
+    snapshotId: built.snapshotId,
+    nodes: built.nodes,
     appName,
     windowTitle,
     hwnd,
-    text: markScreenText(`${header}\n${list}${tail}${opaque}`),
+    text: built.text,
   }
 }
 
@@ -2121,11 +2571,16 @@ function ingestReturnedTree(run, res, scope, maxLines, settings?) {
    it and hand the fresh screen back — the next step needs no extra read.
    Returns null when the window never shows up, so the caller keeps the
    plain snapshot hint instead of a stale screen. */
-async function openedItemScreen(run, query, settings?) {
+async function openedItemScreen(run: any, query: unknown, settings?: any) {
   const want = String(query || '').trim()
   if (!want) return null
-  for (let attempt = 0; attempt < 5; attempt++) {
-    if (attempt > 0) await sleepMs(600)
+  const deadline = Date.now() + OPENED_ITEM_SCREEN_DEADLINE_MS
+  for (let attempt = 0; attempt < OPENED_ITEM_SCREEN_ATTEMPTS; attempt++) {
+    if (attempt > 0) {
+      if (isPastDeadline(deadline)) break
+      await sleepMs(OPENED_ITEM_SCREEN_RETRY_MS, { deadline })
+      if (isPastDeadline(deadline)) break
+    }
     let dump = null
     try {
       dump = await uiaProvider.dumpTree('active', 0)
@@ -2147,9 +2602,9 @@ async function openedItemScreen(run, query, settings?) {
   return null
 }
 
-function bestTypeTarget(nodes) {
+function bestTypeTarget(nodes: unknown) {
   const list = Array.isArray(nodes) ? nodes : []
-  const norm = (s) => uiaNodes.normalizeText(s).replace(/\s+/g, '')
+  const norm = (s: unknown) => uiaNodes.normalizeText(s).replace(/\s+/g, '')
   return list.find((n) => norm(n.control) === 'edit')
     || list.find((n) => norm(n.control) === 'document')
     || null
@@ -2177,7 +2632,7 @@ function framesBaseDir() {
 
 // One-time move from the pre-unification home inside the extension storage
 // dir. Idempotent: only runs while the new home is still missing.
-function migrateLegacyFramesDir(dataDir, extId, next) {
+function migrateLegacyFramesDir(dataDir: string, extId: string, next: string): void {
   try {
     if (fs.existsSync(next)) return
     const legacy = path.join(dataDir, 'extensions', extId, 'frames')
@@ -2189,62 +2644,114 @@ function migrateLegacyFramesDir(dataDir, extId, next) {
   }
 }
 
-function safeRunDir(runId) {
+function safeRunDir(runId: unknown): string | null {
   const safe = String(runId || '').replace(/[^a-zA-Z0-9_-]/g, '')
   return safe || null
 }
 
-function pruneRunFrames() {
+const frameStates = new Map<string, FrameState>()
+let runFramesPruneAt = 0
+let runFramesPruneInFlight: Promise<void> | null = null
+
+async function pruneRunFrames(): Promise<void> {
   try {
     const base = framesBaseDir()
     if (!base || !fs.existsSync(base)) return
-    const dirs = fs.readdirSync(base)
-      .map((name) => {
-        const full = path.join(base, name)
-        let mtime = 0
-        let isDir = false
-        try {
-          const st = fs.statSync(full)
-          isDir = st.isDirectory()
-          mtime = st.mtimeMs
-        } catch (err) {
-          void debugLog(`pruneRunFrames stat skipped "${full}": ${errorText(err)}`)
-        }
-        return { name, full, mtime, isDir }
-      })
-      .filter((d) => d.isDir)
-      .sort((a, b) => b.mtime - a.mtime)
-    for (const old of dirs.slice(MAX_KEPT_RUNS_WITH_FRAMES)) {
-      fs.rmSync(old.full, { recursive: true, force: true })
+    const names = await fsp.readdir(base)
+    const dirs: Array<{ name: string; full: string; mtime: number; isDir: boolean }> = []
+    for (const name of names) {
+      const full = path.join(base, name)
+      let mtime = 0
+      let isDir = false
+      try {
+        const st = await fsp.stat(full)
+        isDir = st.isDirectory()
+        mtime = st.mtimeMs
+      } catch (err) {
+        void debugLog(`pruneRunFrames stat skipped "${full}": ${errorText(err)}`)
+      }
+      dirs.push({ name, full, mtime, isDir })
+    }
+    const sorted = dirs.filter((d) => d.isDir).sort((a, b) => b.mtime - a.mtime)
+    for (const old of sorted.slice(MAX_KEPT_RUNS_WITH_FRAMES)) {
+      try {
+        await fsp.rm(old.full, { recursive: true, force: true })
+      } catch {
+        /* best effort */
+      }
     }
   } catch (err) {
     void debugLog(`pruneRunFrames failed: ${errorText(err)}`)
   }
 }
 
-async function captureRunFrame(run, label, context?) {
+function pruneRunFramesThrottled(): Promise<void> {
+  const now = Date.now()
+  if (runFramesPruneInFlight) return runFramesPruneInFlight
+  if (now - runFramesPruneAt < PRUNE_INTERVAL_MS) return Promise.resolve()
+  runFramesPruneAt = now
+  runFramesPruneInFlight = pruneRunFrames().finally(() => {
+    runFramesPruneInFlight = null
+  })
+  return runFramesPruneInFlight
+}
+
+function setFrameState(runId: string, state: FrameState): void {
+  frameStates.set(runId, state)
+  if (frameStates.size > MAX_KEPT_RUNS_WITH_FRAMES * 5) {
+    const oldest = frameStates.keys().next()
+    if (!oldest.done) frameStates.delete(oldest.value)
+  }
+}
+
+async function getFrameState(runId: string, dir: string): Promise<FrameState> {
+  const existing = frameStates.get(runId)
+  if (existing) return existing
+  let count = 0
+  let maxSeq = 0
+  try {
+    const files = await fsp.readdir(dir)
+    for (const file of files) {
+      const match = /^step-(\d+)\.jpg$/.exec(file)
+      if (!match) continue
+      count++
+      const seq = Number(match[1])
+      if (Number.isFinite(seq) && seq > maxSeq) maxSeq = seq
+    }
+  } catch {
+    count = 0
+    maxSeq = 0
+  }
+  const fresh: FrameState = { nextSeq: maxSeq + 1, count }
+  const raced = frameStates.get(runId)
+  if (raced) return raced
+  setFrameState(runId, fresh)
+  return fresh
+}
+
+async function captureRunFrame(run: any, label: unknown, context?: unknown) {
   try {
     const base = framesBaseDir()
     const safe = run && safeRunDir(run.id)
     if (!base || !safe || !uiaProvider.isSupported()) return null
     const dir = path.join(base, safe)
-    let existing = 0
-    try {
-      existing = fs.readdirSync(dir).filter((f) => f.endsWith('.jpg')).length
-    } catch (err) {
-      void debugLog(`captureRunFrame existing frame count skipped: ${errorText(err)}`)
-      existing = 0
-    }
-    if (existing >= MAX_FRAMES_PER_RUN) return null
-    await fs.promises.mkdir(dir, { recursive: true })
-    pruneRunFrames()
-    const file = `step-${String(existing + 1).padStart(2, '0')}.jpg`
+    const state = await getFrameState(safe, dir)
+    if (state.count >= MAX_FRAMES_PER_RUN) return null
+    // Reserve the sequence/count synchronously before the async capture so
+    // concurrent calls can neither collide nor exceed the per-run cap.
+    const seq = state.nextSeq
+    state.nextSeq += 1
+    state.count += 1
+    await fsp.mkdir(dir, { recursive: true })
+    await pruneRunFramesThrottled()
+    const file = `step-${String(seq).padStart(2, '0')}.jpg`
     const res = await uiaProvider.captureDisplayToFile(path.join(dir, file))
     if (res && res.ok === true) {
       const rel = `${safe}/${file}`
       desktopRuns.appendStep(run.id, { kind: 'frame', label: String(label || '').slice(0, 300), frame: rel, context: context || undefined })
       return rel
     }
+    state.count = Math.max(0, state.count - 1)
     return null
   } catch (err) {
     void debugLog(`captureRunFrame failed: ${errorText(err)}`)
@@ -2252,7 +2759,7 @@ async function captureRunFrame(run, label, context?) {
   }
 }
 
-function readFrameDataUrl(rel) {
+function readFrameDataUrl(rel: unknown): string | null {
   try {
     const base = framesBaseDir()
     if (!base || !rel) return null
@@ -2268,23 +2775,23 @@ function readFrameDataUrl(rel) {
   }
 }
 
-function listRunFrames(runId) {
+function listRunFrames(runId: unknown): string[] {
   try {
     const base = framesBaseDir()
     const safe = safeRunDir(runId)
     if (!base || !safe) return []
     const dir = path.join(base, safe)
     return fs.readdirSync(dir)
-      .filter((f) => f.endsWith('.jpg'))
+      .filter((f: string) => f.endsWith('.jpg'))
       .sort()
-      .map((f) => `${safe}/${f}`)
+      .map((f: string) => `${safe}/${f}`)
   } catch (err) {
     void debugLog(`listRunFrames failed: ${errorText(err)}`)
     return []
   }
 }
 
-async function attachPreview(card, run) {
+async function attachPreview(card: any, run: any) {
   try {
     const steps = Array.isArray(run.steps) ? run.steps : []
     let lastFrame = null
@@ -2315,7 +2822,7 @@ async function attachPreview(card, run) {
 /* Replay honesty: the run keeps every step but only up to
    MAX_FRAMES_PER_RUN screenshots — the page marks the replay partial
    instead of looking complete. Pure so the rule stays covered by tests. */
-function computeFramesTruncation(frameStepCount, slideCount) {
+function computeFramesTruncation(frameStepCount: unknown, slideCount: unknown): boolean {
   if (frameStepCount === null || frameStepCount === undefined) return false
   if (slideCount === null || slideCount === undefined) return false
   const total = Number(frameStepCount)
@@ -2326,7 +2833,7 @@ function computeFramesTruncation(frameStepCount, slideCount) {
 
 /* True only for a real snapshot whose tree exposes nothing actionable
    (missing/empty snapshots carry no signal, so they stay unflagged). */
-function shouldFlagOpaqueScreen(snapshot) {
+function shouldFlagOpaqueScreen(snapshot: any): boolean {
   if (!snapshot || !Array.isArray(snapshot.nodes) || snapshot.nodes.length === 0) return false
   try {
     return uiaNodes.isTreeOpaque(snapshot.nodes)
@@ -2354,7 +2861,7 @@ const MAX_CAPTURE_FILE_BYTES = 6 * 1024 * 1024
 const MAX_SHOW_EMBED_BYTES = 2 * 1024 * 1024
 const MAX_SHOW_IMAGES = 6
 const IMAGE_FILE_RE = /\.(png|jpe?g|webp|gif|bmp)$/i
-const IMAGE_MIME_TYPES = {
+const IMAGE_MIME_TYPES: Record<string, string> = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.png': 'image/png',
@@ -2377,16 +2884,16 @@ function capturesBaseDir() {
 
 /* Pure: files to delete so the captures folder stays bounded — everything
    older than maxAgeMs, plus the oldest files above maxFiles. */
-function selectCapturesToPrune(entries, opts) {
+function selectCapturesToPrune(entries: unknown, opts?: { maxFiles?: number; maxAgeMs?: number; now?: number }): string[] {
   const list = Array.isArray(entries) ? entries : []
-  const maxFiles = opts && Number.isFinite(opts.maxFiles) ? opts.maxFiles : MAX_CAPTURE_FILES
-  const maxAgeMs = opts && Number.isFinite(opts.maxAgeMs) ? opts.maxAgeMs : CAPTURE_RETENTION_MS
-  const now = opts && Number.isFinite(opts.now) ? opts.now : Date.now()
+  const maxFiles = opts && typeof opts.maxFiles === 'number' && Number.isFinite(opts.maxFiles) ? opts.maxFiles : MAX_CAPTURE_FILES
+  const maxAgeMs = opts && typeof opts.maxAgeMs === 'number' && Number.isFinite(opts.maxAgeMs) ? opts.maxAgeMs : CAPTURE_RETENTION_MS
+  const now = opts && typeof opts.now === 'number' && Number.isFinite(opts.now) ? opts.now : Date.now()
   const sorted = list
     .filter((entry) => entry && typeof entry.name === 'string' && entry.name)
     .slice()
     .sort((a, b) => Number(b.mtimeMs || 0) - Number(a.mtimeMs || 0))
-  const doomed = []
+  const doomed: string[] = []
   sorted.forEach((entry, index) => {
     const ageMs = now - Number(entry.mtimeMs || 0)
     if (index >= maxFiles || ageMs > maxAgeMs) doomed.push(entry.name)
@@ -2394,26 +2901,31 @@ function selectCapturesToPrune(entries, opts) {
   return doomed
 }
 
-function pruneCaptures() {
+let capturesPruneAt = 0
+let capturesPruneInFlight: Promise<void> | null = null
+
+async function pruneCaptures(): Promise<void> {
   try {
     const base = capturesBaseDir()
     if (!base || !fs.existsSync(base)) return
-    const entries = fs.readdirSync(base).map((name) => {
+    const names = await fsp.readdir(base)
+    const entries: Array<{ name: string; mtimeMs: number }> = []
+    for (const name of names) {
       let mtimeMs = 0
       try {
-        mtimeMs = fs.statSync(path.join(base, name)).mtimeMs
+        mtimeMs = (await fsp.stat(path.join(base, name))).mtimeMs
       } catch (err) {
         void debugLog(`pruneCaptures stat skipped "${name}": ${errorText(err)}`)
         mtimeMs = 0
       }
-      return { name, mtimeMs }
-    })
+      entries.push({ name, mtimeMs })
+    }
     for (const name of selectCapturesToPrune(entries, {
       maxFiles: MAX_CAPTURE_FILES,
       maxAgeMs: CAPTURE_RETENTION_MS,
     })) {
       try {
-        fs.rmSync(path.join(base, name), { force: true })
+        await fsp.rm(path.join(base, name), { force: true })
       } catch (err) {
         void debugLog(`pruneCaptures remove failed "${name}": ${errorText(err)}`)
       }
@@ -2423,11 +2935,22 @@ function pruneCaptures() {
   }
 }
 
+function pruneCapturesThrottled(): Promise<void> {
+  const now = Date.now()
+  if (capturesPruneInFlight) return capturesPruneInFlight
+  if (now - capturesPruneAt < PRUNE_INTERVAL_MS) return Promise.resolve()
+  capturesPruneAt = now
+  capturesPruneInFlight = pruneCaptures().finally(() => {
+    capturesPruneInFlight = null
+  })
+  return capturesPruneInFlight
+}
+
 /* Pure: file name for a capture. `suffix` identifies the target (d1, d2, win)
    and `token` keeps two captures in the same second apart. */
-function captureFileName(now, suffix, token) {
-  const date = now instanceof Date ? now : new Date(now || Date.now())
-  const pad = (n) => String(n).padStart(2, '0')
+function captureFileName(now: unknown, suffix: unknown, token?: unknown): string {
+  const date = now instanceof Date ? now : new Date((typeof now === 'number' || typeof now === 'string' ? now : 0) || Date.now())
+  const pad = (n: number) => String(n).padStart(2, '0')
   const stamp =
     `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}` +
     `-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`
@@ -2443,7 +2966,7 @@ function nextCaptureToken() {
 
 /* Pure: canonical capture scope from model input. `app` alone means the
    program window; unknown values fall back to a single-display capture. */
-function resolveCaptureScope(scope, hasApp) {
+function resolveCaptureScope(scope: unknown, hasApp: boolean): string {
   const value = String(scope || '').trim().toLowerCase()
   if (['all', 'todos', 'all_displays', 'all-displays', 'monitors'].includes(value)) return 'all'
   if (['window', 'app', 'program', 'programa', 'janela', 'application'].includes(value)) return 'window'
@@ -2454,15 +2977,15 @@ function resolveCaptureScope(scope, hasApp) {
 /* Pure: sanitized 0-based display index for capture/describe calls.
    Omitted/null/empty or unusable values map to null (omit the screen option
    so the provider uses its foreground-aware default instead of raw input). */
-function sanitizeScreenIndex(value) {
+function sanitizeScreenIndex(value: unknown): number | null {
   if (value === undefined || value === null || value === '') return null
   const n = Math.trunc(Number(value))
   if (!Number.isFinite(n) || n < 0) return null
   return n
 }
 
-function hasAppAllowlist(settings) {
-  return !!(settings && Array.isArray(settings.allowedApps) && settings.allowedApps.some((app) => String(app || '').trim()))
+function hasAppAllowlist(settings: any): boolean {
+  return !!(settings && Array.isArray(settings.allowedApps) && settings.allowedApps.some((app: unknown) => String(app || '').trim()))
 }
 
 /* Pure allowlist decision for describe/screenshot captures.
@@ -2471,7 +2994,7 @@ function hasAppAllowlist(settings) {
      allowlist (fail closed when the active app cannot be verified), and the
      result carries a warning that screen captures include every visible
      window. An empty allowlist keeps the existing unrestricted behavior. */
-function captureAllowlistDecision(settings, input) {
+function captureAllowlistDecision(settings: any, input: any): { allowed: boolean; warning?: string; error?: string } {
   const src = input && typeof input === 'object' ? input : {}
   if (!hasAppAllowlist(settings)) return { allowed: true, warning: '' }
   const scope = String(src.scope || 'window').toLowerCase()
@@ -2508,7 +3031,7 @@ function captureAllowlistDecision(settings, input) {
   }
 }
 
-async function detectActiveAppName() {
+async function detectActiveAppName(): Promise<string> {
   try {
     const dump = await uiaProvider.dumpTree('active')
     if (dump && dump.ok === true) return String(dump.appName || '').trim()
@@ -2524,7 +3047,7 @@ async function detectActiveAppName() {
    other images can be attached from elsewhere); the extension allowlist
    (IMAGE_FILE_RE), regular-file check and size caps in readCaptureDataUrl
    are enforced so non-image or oversized files are rejected. */
-function resolveImagePath(value, baseDir) {
+function resolveImagePath(value: unknown, baseDir: string | null) {
   const raw = String(value || '').trim().replace(/^"(.*)"$/, '$1')
   if (!raw) return { ok: false, error: 'Empty image path' }
   let full = raw
@@ -2542,7 +3065,7 @@ function resolveImagePath(value, baseDir) {
 /* Reads one image file for the chat card asynchronously (no blocking sync IO
    in the worker). Oversized JPEGs are downscaled to the card policy; other
    formats are embedded as-is within the size cap. */
-async function readCaptureDataUrl(fullPath) {
+async function readCaptureDataUrl(fullPath: string) {
   try {
     const stat = await fs.promises.stat(fullPath)
     if (!stat.isFile()) return { ok: false, error: 'not a file' }
@@ -2566,14 +3089,14 @@ async function readCaptureDataUrl(fullPath) {
     }
     return { ok: true, dataUrl: `data:${mime};base64,${bytes.toString('base64')}` }
   } catch (err) {
-    return { ok: false, error: err && err.message ? err.message : String(err) }
+    return { ok: false, error: errorMessage(err) }
   }
 }
 
 /* Pure: payload of the `momai-desktop-image` chat card — one entry per image
    (the card renders each one individually) and a title only when asked, so a
    plain print has no extra chrome. */
-function buildImageCardPayload(title, images) {
+function buildImageCardPayload(title: unknown, images?: unknown) {
   const list = (Array.isArray(images) ? images : []).filter(
     (image) => image && typeof image.url === 'string' && image.url
   )
@@ -2587,7 +3110,7 @@ function buildImageCardPayload(title, images) {
 
 /* Resolves a program window for capture/describe: name or title match over the
    currently open top-level windows (same matcher the launch binding uses). */
-async function findCaptureWindow(app) {
+async function findCaptureWindow(app: unknown) {
   try {
     const listed = await uiaProvider.listWindows()
     const windows = listed && listed.ok === true && Array.isArray(listed.windows) ? listed.windows : []
@@ -2600,277 +3123,309 @@ async function findCaptureWindow(app) {
 
 /* A model/chat call always carries a threadId (or prompt context); the page
    route calls the hidden settings route tool with only a client id. */
-function isModelToolCall(threadId, context) {
+function isModelToolCall(threadId: unknown, context: unknown): boolean {
   if (typeof threadId === 'string' && threadId.trim()) return true
-  const ctx = context && typeof context === 'object' && !Array.isArray(context) ? context : {}
+  const ctx: Record<string, unknown> = context && typeof context === 'object' && !Array.isArray(context) ? context as Record<string, unknown> : {}
   if (typeof ctx.threadId === 'string' && ctx.threadId.trim()) return true
   if (typeof ctx.prompt === 'string' && ctx.prompt.trim()) return true
   if (ctx.youtubeAutoplay !== undefined) return true
   return false
 }
 
-async function handleDesktopTool({ toolName, args, content, momai, threadId, context }) {
-  const params = args && typeof args === 'object' ? args : {}
+/* Settings helpers: delegate to the runs module when it provides the strict
+   helpers, otherwise fall back to the inline patch detection / plain load. */
+type DesktopRunsSettingsExt = DesktopRunsModule & {
+  hasSettingsPatch?: (params: Record<string, any>) => boolean
+  loadSettingsStrict?: (momai: any) => Promise<Record<string, any>>
+}
 
-  /* ── desktop_turn_card: host-only card for manifest.chatHooks.onTurnEnd.
-         Not exposed to the model (absent from `tools`), invoked by the host
-         once the turn ends so the replay card always lands at the end of the
-         chat, even when the task never called desktop_stop_run. ── */
-  if (toolName === 'desktop_turn_card') {
-    let run = desktopRuns.latestActiveRun()
-    if (!run) {
-      const latest = desktopRuns.listRuns(1)[0]
-      run = latest ? desktopRuns.getRun(String(latest.id)) : null
-    }
-    if (!run) {
-      return { tool: toolName, instruction: 'No desktop run to show.' }
-    }
-    const card = desktopRuns.buildRunCard(run)
-    await attachPreview(card, run)
+function runtimeHasSettingsPatch(params: Record<string, any>): boolean {
+  const runs = desktopRuns as DesktopRunsSettingsExt
+  if (typeof runs.hasSettingsPatch === 'function') return runs.hasSettingsPatch(params)
+  return params.allowedApps !== undefined
+    || params.recordVisuals !== undefined
+    || params.maxSteps !== undefined
+    || params.maxRunMinutes !== undefined
+    || params.safeStop !== undefined
+    || params.backgroundOnly !== undefined
+    || params.askBeforeForeground !== undefined
+}
+
+async function runtimeLoadSettingsStrict(momai: Record<string, any>): Promise<Record<string, any>> {
+  const runs = desktopRuns as DesktopRunsSettingsExt
+  if (typeof runs.loadSettingsStrict === 'function') return runs.loadSettingsStrict(momai)
+  return desktopRuns.loadSettings(momai)
+}
+
+type ToolContextWithModelCall = ToolContext & {
+  threadId?: unknown
+  context?: unknown
+}
+
+async function handleDesktopTurnCard(ctx: ToolContext): Promise<ToolResult> {
+  const { toolName, params, content, momai } = ctx
+  let run = desktopRuns.latestActiveRun()
+  if (!run) {
+    const latest = desktopRuns.listRuns(1)[0]
+    run = latest ? desktopRuns.getRun(String(latest.id)) : null
+  }
+  if (!run) {
+    return { tool: toolName, instruction: 'No desktop run to show.' }
+  }
+  const card = desktopRuns.buildRunCard(run)
+  await attachPreview(card, run)
+  return {
+    tool: toolName,
+    structuredResponse: card,
+    instruction: JSON.stringify({ runId: run.id, status: run.status }),
+  }
+}
+
+async function handleDesktopListRuns(ctx: ToolContext): Promise<ToolResult> {
+  const { toolName, params, content, momai } = ctx
+  const limit = Number(params.limit) > 0 ? Number(params.limit) : 10
+  const items = desktopRuns.listRuns(limit)
+  return {
+    tool: toolName,
+    instruction: JSON.stringify({ runs: items, total: items.length }),
+  }
+}
+
+async function handleDesktopGetRun(ctx: ToolContext): Promise<ToolResult> {
+  const { toolName, params, content, momai } = ctx
+  const run = params.runId
+    ? desktopRuns.getRun(String(params.runId))
+    : desktopRuns.latestActiveRun()
+  if (!run) {
+    return { tool: toolName, instruction: 'Desktop run not found. Start with desktop_snapshot.' }
+  }
+  const summary = run.steps.length === 0
+    ? 'No steps yet.'
+    : run.steps.slice(-8).map((s: any) => `- ${s.label}`).join('\n')
+  const card = desktopRuns.buildRunCard(run)
+  await attachPreview(card, run)
+  return {
+    tool: toolName,
+    structuredResponse: card,
+    instruction: JSON.stringify({
+      runId: run.id,
+      objective: run.objective,
+      status: run.status,
+      totalSteps: run.steps.length,
+      updatedAt: run.updatedAt,
+      steps: run.steps.slice(-MAX_GET_RUN_STEPS),
+      summary,
+    }),
+  }
+}
+
+async function handleDesktopGetFrames(ctx: ToolContext): Promise<ToolResult> {
+  const { toolName, params, content, momai } = ctx
+  const run = params.runId
+    ? desktopRuns.getRun(String(params.runId))
+    : desktopRuns.latestActiveRun()
+  if (!run) {
     return {
       tool: toolName,
-      structuredResponse: card,
-      instruction: JSON.stringify({ runId: run.id, status: run.status }),
+      instruction: JSON.stringify({ frames: [] }),
+      frames: [],
+      framesTruncated: false,
+      framesTotal: 0,
     }
   }
-
-  /* ── desktop_list_runs / desktop_get_run / desktop_stop_run / desktop_settings ── */
-  if (toolName === 'desktop_list_runs') {
-    const limit = Number(params.limit) > 0 ? Number(params.limit) : 10
-    const items = desktopRuns.listRuns(limit)
-    return {
-      tool: toolName,
-      instruction: JSON.stringify({ runs: items, total: items.length }),
-    }
+  const rels = listRunFrames(run.id).slice(0, MAX_FRAMES_PER_RUN)
+  const steps = Array.isArray(run.steps) ? run.steps : []
+  const frameSteps = steps.filter((s: any) => s && s.frame)
+  const byFile: Record<string, string> = {}
+  for (const rel of rels) {
+    const dataUrl = readFrameDataUrl(rel)
+    if (dataUrl) { const key = String(rel.split('/').pop()); byFile[key] = dataUrl }
   }
+  /* One slide per screenshot, each carrying its own caption (step label
+     + app context) — no separate title images. */
+  const slides = []
+  const stepFiles = rels
+    .map((r: string) => r.split('/').pop())
+    .filter((f): f is string => typeof f === 'string' && /^step-\d+\.jpg$/.test(f))
+    .sort((a, b) => Number(a.split('-')[1]) - Number(b.split('-')[1]))
+  for (const file of stepFiles) {
+    const dataUrl = byFile[file]
+    if (!dataUrl) continue
+    const step = frameSteps.find((s: any) => String(s.frame || '').endsWith(`/${file}`))
+    slides.push({
+      kind: 'image',
+      label: step && step.label ? step.label : '',
+      subtitle: step && step.context ? step.context : '',
+      ts: (step && step.ts) || run.updatedAt,
+      dataUrl,
+    })
+  }
+  /* Note: slides ride in a top-level field (page reads it straight from
+     the route response); the LLM only ever sees the small summary. */
+  return {
+    tool: toolName,
+    instruction: JSON.stringify({ runId: run.id, total: slides.length }),
+    frames: slides,
+    framesTruncated: computeFramesTruncation(frameSteps.length, slides.length),
+    framesTotal: frameSteps.length,
+  }
+}
 
-  if (toolName === 'desktop_get_run') {
-    const run = params.runId
-      ? desktopRuns.getRun(String(params.runId))
-      : desktopRuns.latestActiveRun()
-    if (!run) {
-      return { tool: toolName, instruction: 'Desktop run not found. Start with desktop_snapshot.' }
-    }
-    const summary = run.steps.length === 0
-      ? 'No steps yet.'
-      : run.steps.slice(-8).map((s) => `- ${s.label}`).join('\n')
-    const card = desktopRuns.buildRunCard(run)
-    await attachPreview(card, run)
+/* Model-facing settings are strictly read-only: the assistant can never
+   loosen its own guardrails. Users change them on the MomAI Desktop page,
+   whose host route invokes the hidden page tool below. */
+async function handleDesktopSettings(ctx: ToolContext): Promise<ToolResult> {
+  const { toolName, params, content, momai } = ctx
+  const settings = await desktopRuns.loadSettings(momai)
+  if (runtimeHasSettingsPatch(params)) {
     return {
       tool: toolName,
-      structuredResponse: card,
       instruction: JSON.stringify({
-        runId: run.id,
-        objective: run.objective,
-        status: run.status,
-        totalSteps: run.steps.length,
-        updatedAt: run.updatedAt,
-        steps: run.steps.slice(-30),
-        summary,
+        ok: false,
+        error: 'settings_read_only',
+        message: 'Desktop settings are read-only for the assistant. Ask the user to change them on the MomAI Desktop page.',
+        settings,
       }),
     }
   }
+  return {
+    tool: toolName,
+    instruction: JSON.stringify({ settings }),
+  }
+}
 
-  if (toolName === 'desktop_get_frames') {
-    const run = params.runId
-      ? desktopRuns.getRun(String(params.runId))
-      : desktopRuns.latestActiveRun()
-    if (!run) {
-      return {
-        tool: toolName,
-        instruction: JSON.stringify({ frames: [] }),
-        frames: [],
-        framesTruncated: false,
-        framesTotal: 0,
-      }
-    }
-    const rels = listRunFrames(run.id).slice(0, MAX_FRAMES_PER_RUN)
-    const steps = Array.isArray(run.steps) ? run.steps : []
-    const frameSteps = steps.filter((s) => s && s.frame)
-    const byFile = {}
-    for (const rel of rels) {
-      const dataUrl = readFrameDataUrl(rel)
-      if (dataUrl) byFile[rel.split('/').pop()] = dataUrl
-    }
-    /* One slide per screenshot, each carrying its own caption (step label
-       + app context) — no separate title images. */
-    const slides = []
-    const stepFiles = rels
-      .map((r) => r.split('/').pop())
-      .filter((f) => /^step-\d+\.jpg$/.test(f))
-      .sort()
-    for (const file of stepFiles) {
-      if (!byFile[file]) continue
-      const step = frameSteps.find((s) => String(s.frame || '').endsWith(`/${file}`))
-      slides.push({
-        kind: 'image',
-        label: step && step.label ? step.label : '',
-        subtitle: step && step.context ? step.context : '',
-        ts: (step && step.ts) || run.updatedAt,
-        dataUrl: byFile[file],
-      })
-    }
-    /* Note: slides ride in a top-level field (page reads it straight from
-       the route response); the LLM only ever sees the small summary. */
+/* Hidden page/host route tool (manifest routes /settings). Not exposed in
+   `tools`; refuses calls that originate from the model/chat thread. */
+async function handleDesktopPageSettings(ctx: ToolContextWithModelCall): Promise<ToolResult> {
+  const { toolName, params, content, momai } = ctx
+  if (isModelToolCall(ctx.threadId, ctx.context)) {
     return {
       tool: toolName,
-      instruction: JSON.stringify({ runId: run.id, total: slides.length }),
-      frames: slides,
-      framesTruncated: computeFramesTruncation(frameSteps.length, slides.length),
-      framesTotal: frameSteps.length,
+      instruction: JSON.stringify({
+        ok: false,
+        error: 'settings_page_only',
+        message: 'Desktop settings can only be changed from the MomAI Desktop page.',
+      }),
     }
   }
-
-  /* Model-facing settings are strictly read-only: the assistant can never
-     loosen its own guardrails. Users change them on the MomAI Desktop page,
-     whose host route invokes the hidden page tool below. */
-  if (toolName === 'desktop_settings') {
-    const settings = await desktopRuns.loadSettings(momai)
-    if (desktopRuns.hasSettingsPatch(params)) {
-      return {
-        tool: toolName,
-        instruction: JSON.stringify({
-          ok: false,
-          error: 'settings_read_only',
-          message: 'Desktop settings are read-only for the assistant. Ask the user to change them on the MomAI Desktop page.',
-          settings,
-        }),
-      }
-    }
-    return {
-      tool: toolName,
-      instruction: JSON.stringify({ settings }),
-    }
-  }
-
-  /* Hidden page/host route tool (manifest routes /settings). Not exposed in
-     `tools`; refuses calls that originate from the model/chat thread. */
-  if (toolName === 'desktop_page_settings') {
-    if (isModelToolCall(threadId, context)) {
-      return {
-        tool: toolName,
-        instruction: JSON.stringify({
-          ok: false,
-          error: 'settings_page_only',
-          message: 'Desktop settings can only be changed from the MomAI Desktop page.',
-        }),
-      }
-    }
-    if (desktopRuns.hasSettingsPatch(params)) {
-      try {
-        const settings = await desktopRuns.saveSettings(momai, params)
-        return { tool: toolName, instruction: JSON.stringify({ ok: true, settings }) }
-      } catch (err) {
-        return {
-          tool: toolName,
-          instruction: JSON.stringify({
-            ok: false,
-            error: 'settings_save_failed',
-            message: err && err.message ? err.message : String(err),
-          }),
-        }
-      }
-    }
+  if (runtimeHasSettingsPatch(params)) {
     try {
-      const settings = await desktopRuns.loadSettingsStrict(momai)
+      const settings = await desktopRuns.saveSettings(momai, params)
       return { tool: toolName, instruction: JSON.stringify({ ok: true, settings }) }
     } catch (err) {
       return {
         tool: toolName,
         instruction: JSON.stringify({
           ok: false,
-          error: 'settings_load_failed',
-          message: err && err.message ? err.message : String(err),
+          error: 'settings_save_failed',
+          message: errorMessage(err),
         }),
       }
     }
   }
-
-  if (toolName === 'desktop_stop_run') {
-    const run = params.runId
-      ? desktopRuns.getRun(String(params.runId))
-      : desktopRuns.latestActiveRun()
-    if (!run) {
-      return { tool: toolName, instruction: 'No active desktop run to stop.' }
-    }
-    desktopRuns.finishRun(run.id, 'stopped')
-    desktopRuns.appendStep(run.id, { kind: 'info', label: t('stopped') })
-    await desktopRuns.emitRunEvent(momai, 'desktop_run_finished', { runId: run.id, status: 'stopped' })
-    /* Text only: the single run card is attached by the host at turn end
-       (manifest.chatHooks.onTurnEnd -> desktop_turn_card). */
+  try {
+    const settings = await runtimeLoadSettingsStrict(momai)
+    return { tool: toolName, instruction: JSON.stringify({ ok: true, settings }) }
+  } catch (err) {
     return {
       tool: toolName,
-      instruction: JSON.stringify({ runId: run.id, status: 'stopped' }),
+      instruction: JSON.stringify({
+        ok: false,
+        error: 'settings_load_failed',
+        message: errorMessage(err),
+      }),
     }
   }
+}
 
-  /* ── desktop_launch: focus-free program opener via Windows Search ── */
-  if (toolName === 'desktop_launch') {
-    const query = String(params.query || '').trim()
-    if (!query) {
-      return { tool: toolName, instruction: 'Tell me the program name to launch (query).' }
-    }
-    const directUrl = extractFirstWebUrl(query)
-    if (directUrl) {
-      return { tool: toolName, instruction: `That request already contains a web address (${directUrl}). Call desktop_launch again with just the program name (query), then take a desktop_snapshot and type the address in the address bar (desktop_type with submit:true, or focus it with desktop_press ^l first).` }
-    }
-    if (!uiaProvider.isSupported()) {
-      return { tool: toolName, instruction: DESKTOP_NOT_SUPPORTED_MSG }
-    }
-    /* Loaded once up front so guardrails gate every launch path. */
-    const launchSettings = await desktopRuns.loadSettings(momai)
-    const objective = `Abrir ${query.slice(0, 120)}`
-    let run = desktopRuns.latestActiveRun()
-    const runFresh = run && Date.now() - Date.parse(run.updatedAt) < 10 * 60 * 1000
-    if (!runFresh) run = desktopRuns.createRun(objective)
-    const priorApp = runFresh ? String(run.snapshotApp || '') : ''
-    const safeQuery = sanitizeInlineText(query, 120)
-    const launchResult = await launchAndVerify({
-      query,
-      settings: launchSettings,
-      run,
-      momai,
-      priorApp,
-      allowForeground: params.allowForeground,
-      allowWinsearch: true,
-      verifyRounds: 1,
-    })
-    const blockedInstruction = (appName) =>
-      `App "${sanitizeInlineText(appName || 'unknown', 120)}" is not in the allowed list. Ask the user to allow it on the MomAI Desktop page.`
-    if (launchResult.status === 'refused') {
-      const detail = String(launchResult.detail || 'Launch refused')
-      desktopRuns.appendStep(run.id, { kind: 'error', label: `Launch "${safeQuery}" refused: ${sanitizeInlineText(detail, 200)}` })
-      return { tool: toolName, instruction: detail }
-    }
-    if (launchResult.status === 'consent') {
-      return { tool: toolName, instruction: `${launchResult.detail} — call desktop_launch again with allowForeground:true after user confirms.` }
-    }
-    if (launchResult.status === 'blocked') {
-      desktopRuns.appendStep(run.id, { kind: 'error', label: `Launch "${safeQuery}" blocked: app "${sanitizeInlineText(launchResult.app || 'unknown', 120)}" not in allowed list` })
-      return { tool: toolName, instruction: blockedInstruction(launchResult.app) }
-    }
-    if (launchResult.status === 'failed' || launchResult.status === 'unavailable') {
-      const detail = sanitizeInlineText(launchResult.detail || 'unknown error', 200)
-      desktopRuns.appendStep(run.id, { kind: 'error', label: `Launch "${safeQuery}" failed: ${detail}` })
-      return { tool: toolName, instruction: `Could not launch "${safeQuery}" via Windows Search: ${detail}.` }
-    }
-    if (launchResult.status === 'miss') {
-      const postApp = sanitizeInlineText(launchResult.app || 'unknown', 120)
-      desktopRuns.appendStep(run.id, { kind: 'error', label: `Launch "${safeQuery}" missed: foreground is "${postApp}"` })
-      return { tool: toolName, instruction: `Launch "${safeQuery}" was sent but the foreground is still "${postApp}" — the program may be opening slowly or the search missed. Wait and call desktop_snapshot again; if it never appears, relaunch. ${DIR_SHORT_UPDATE}` }
-    }
-    const launchLabelBase = launchResult.method === 'start-apps' ? launchResult.label : query
-    if (launchResult.rebound) {
-      const reboundTitle = sanitizeInlineText(launchResult.title || launchResult.app || '', 120)
-      const reboundLabel = `${t('launched', sanitizeInlineText(launchLabelBase, 120))} → "${reboundTitle}"`
-      desktopRuns.appendStep(run.id, { kind: 'action', label: reboundLabel })
-      await desktopRuns.emitRunEvent(momai, 'desktop_run_step', { runId: run.id, kind: 'action', label: reboundLabel })
-      const foregroundApp = sanitizeInlineText(
-        (launchResult.screen && launchResult.screen.appName) || launchResult.foregroundApp || 'the foreground window',
-        120
-      )
-      return { tool: toolName, instruction: `Launched "${sanitizeInlineText(launchLabelBase, 120)}" — it is open behind "${foregroundApp}". The run is bound to "${reboundTitle}": call desktop_snapshot with apps:"${safeQuery}" to see it and continue the task with its refs. Do not relaunch.` }
-    }
+async function handleDesktopStopRun(ctx: ToolContext): Promise<ToolResult> {
+  const { toolName, params, content, momai } = ctx
+  const run = params.runId
+    ? desktopRuns.getRun(String(params.runId))
+    : desktopRuns.latestActiveRun()
+  if (!run) {
+    return { tool: toolName, instruction: 'No active desktop run to stop.' }
+  }
+  desktopRuns.finishRun(run.id, 'stopped')
+  desktopRuns.appendStep(run.id, { kind: 'info', label: t('stopped') })
+  await desktopRuns.emitRunEvent(momai, 'desktop_run_finished', { runId: run.id, status: 'stopped' })
+  /* Text only: the single run card is attached by the host at turn end
+     (manifest.chatHooks.onTurnEnd -> desktop_turn_card). */
+  return {
+    tool: toolName,
+    instruction: JSON.stringify({ runId: run.id, status: 'stopped' }),
+  }
+}
+
+/* ── desktop_launch: focus-free program opener via Windows Search ── */
+async function handleDesktopLaunch(ctx: ToolContext): Promise<ToolResult> {
+  const { toolName, params, content, momai } = ctx
+  const query = String(params.query || '').trim()
+  if (!query) {
+    return { tool: toolName, instruction: 'Tell me the program name to launch (query).' }
+  }
+  const directUrl = extractFirstWebUrl(query)
+  if (directUrl) {
+    return { tool: toolName, instruction: `That request already contains a web address (${directUrl}). Call desktop_launch again with just the program name (query), then take a desktop_snapshot and type the address in the address bar (desktop_type with submit:true, or focus it with desktop_press ^l first).` }
+  }
+  if (!uiaProvider.isSupported()) {
+    return { tool: toolName, instruction: DESKTOP_NOT_SUPPORTED_MSG }
+  }
+  /* Loaded once up front so guardrails gate every launch path. */
+  const launchSettings = await desktopRuns.loadSettings(momai)
+  const objective = `Abrir ${query.slice(0, MAX_QUERY_LABEL_LENGTH)}`
+  let run = desktopRuns.latestActiveRun()
+  const runFresh = isRunFresh(run)
+  if (!runFresh) run = desktopRuns.createRun(objective)
+  const priorApp = runFresh ? String(run.snapshotApp || '') : ''
+  const safeQuery = sanitizeInlineText(query, 120)
+  const launchResult = await launchAndVerify({
+    query,
+    settings: launchSettings,
+    run,
+    momai,
+    priorApp,
+    allowForeground: params.allowForeground,
+    allowWinsearch: true,
+    verifyRounds: 1,
+  })
+  const blockedInstruction = (appName: unknown) =>
+    `App "${sanitizeInlineText(appName || 'unknown', 120)}" is not in the allowed list. Ask the user to allow it on the MomAI Desktop page.`
+  if (launchResult.status === 'refused') {
+    const detail = String(launchResult.detail || 'Launch refused')
+    desktopRuns.appendStep(run.id, { kind: 'error', label: `Launch "${safeQuery}" refused: ${sanitizeInlineText(detail, 200)}` })
+    return { tool: toolName, instruction: detail }
+  }
+  if (launchResult.status === 'consent') {
+    return { tool: toolName, instruction: `${launchResult.detail} — call desktop_launch again with allowForeground:true after user confirms.` }
+  }
+  if (launchResult.status === 'blocked') {
+    desktopRuns.appendStep(run.id, { kind: 'error', label: `Launch "${safeQuery}" blocked: app "${sanitizeInlineText(launchResult.app || 'unknown', 120)}" not in allowed list` })
+    return { tool: toolName, instruction: blockedInstruction(launchResult.app) }
+  }
+  if (launchResult.status === 'failed' || launchResult.status === 'unavailable') {
+    const detail = sanitizeInlineText(launchResult.detail || 'unknown error', 200)
+    desktopRuns.appendStep(run.id, { kind: 'error', label: `Launch "${safeQuery}" failed: ${detail}` })
+    return { tool: toolName, instruction: `Could not launch "${safeQuery}" via Windows Search: ${detail}.` }
+  }
+  if (launchResult.status === 'miss') {
+    const postApp = sanitizeInlineText(launchResult.app || 'unknown', 120)
+    desktopRuns.appendStep(run.id, { kind: 'error', label: `Launch "${safeQuery}" missed: foreground is "${postApp}"` })
+    return { tool: toolName, instruction: `Launch "${safeQuery}" was sent but the foreground is still "${postApp}" — the program may be opening slowly or the search missed. Wait and call desktop_snapshot again; if it never appears, relaunch. ${DIR_SHORT_UPDATE}` }
+  }
+  const launchLabelBase = launchResult.method === 'start-apps' ? launchResult.label : query
+  if (launchResult.rebound) {
+    const reboundTitle = sanitizeInlineText(launchResult.title || launchResult.app || '', 120)
+    const reboundLabel = `${t('launched', sanitizeInlineText(launchLabelBase, 120))} → "${reboundTitle}"`
+    desktopRuns.appendStep(run.id, { kind: 'action', label: reboundLabel })
+    await desktopRuns.emitRunEvent(momai, 'desktop_run_step', { runId: run.id, kind: 'action', label: reboundLabel })
+    const foregroundApp = sanitizeInlineText(
+      (launchResult.screen && launchResult.screen.appName) || launchResult.foregroundApp || 'the foreground window',
+      120
+    )
+    return { tool: toolName, instruction: `Launched "${sanitizeInlineText(launchLabelBase, 120)}" — it is open behind "${foregroundApp}". The run is bound to "${reboundTitle}": call desktop_snapshot with apps:"${safeQuery}" to see it and continue the task with its refs. Do not relaunch.` }
+  }
+  if (launchResult.status === 'ok') {
     const launchStepLabel = launchResult.method === 'start-apps'
       ? `${t('launched', launchResult.label)} (segundo plano)`
       : `${t('launched', query)} via Windows Search`
@@ -2891,12 +3446,11 @@ async function handleDesktopTool({ toolName, args, content, momai, threadId, con
           instruction: `Launched "${safeQuery}".\nTELA ATUAL (use SOMENTE estas refs):\n${screenText}${verifyNote}\n${DIR_CONTINUE_WITH_REFS} Se App nao for o programa pedido ainda (app abrindo), aguarde e chame desktop_snapshot de novo. ${DIR_NO_FINAL_YET}`,
         }
       }
-
       return {
         tool: toolName,
         instruction: `Launched "${sanitizeInlineText(launchResult.label, 120)}" without taking the mouse or keyboard.\nTELA ATUAL (use SOMENTE estas refs):\n${screenText}\n${DIR_CONTINUE_WITH_REFS} ${DIR_NO_FINAL_YET}`,
       }
-    }
+        }
     return {
       tool: toolName,
       instruction: JSON.stringify({
@@ -2907,1127 +3461,1284 @@ async function handleDesktopTool({ toolName, args, content, momai, threadId, con
         next: 'Chame desktop_snapshot para ver a janela e continuar a tarefa.',
       }),
     }
+      }
+  return {
+    tool: toolName,
+    instruction: `Could not launch "${safeQuery}" via Windows Search: ${sanitizeInlineText(launchResult.detail || 'unknown error', 200)}.`,
   }
+}
 
-  /* ── desktop_describe: look at one screen/window and detail it ── */
-  if (toolName === 'desktop_describe') {
-    if (!uiaProvider.isSupported()) {
-      return { tool: toolName, instruction: DESKTOP_NOT_SUPPORTED_MSG }
+/* ── desktop_describe: look at one screen/window and detail it ── */
+async function handleDesktopDescribe(ctx: ToolContext): Promise<ToolResult> {
+  const { toolName, params, content, momai } = ctx
+  if (!uiaProvider.isSupported()) {
+    return { tool: toolName, instruction: DESKTOP_NOT_SUPPORTED_MSG }
+  }
+  const question = String(params.question || '').trim()
+  const app = String(params.app || '').trim()
+  const describeSettings = await desktopRuns.loadSettings(momai)
+  let shot = null
+  let label = ''
+  let captureWarning = ''
+  if (app) {
+    const target = await findCaptureWindow(app)
+    if (!target) {
+      return {
+        tool: toolName,
+        instruction: `No open window matches "${app}". Check the program name, or open it first with desktop_launch.`,
+      }
     }
-    const question = String(params.question || '').trim()
-    const app = String(params.app || '').trim()
-    const describeSettings = await desktopRuns.loadSettings(momai)
-    let shot = null
-    let label = ''
-    let captureWarning = ''
-    if (app) {
+    const decision = captureAllowlistDecision(describeSettings, {
+      scope: 'window',
+      app: target.app || app,
+    })
+    if (!decision.allowed) return { tool: toolName, instruction: String(decision.error || 'Capture denied by the allowed list.') }
+    label = stepContext(target.app, target.title) || app
+    shot = await uiaProvider.captureWindowDataUrl(target.hwnd)
+  } else {
+    const activeApp = hasAppAllowlist(describeSettings) ? await detectActiveAppName() : ''
+    const decision = captureAllowlistDecision(describeSettings, { scope: 'display', activeApp })
+    if (!decision.allowed) return { tool: toolName, instruction: String(decision.error || 'Capture denied by the allowed list.') }
+    captureWarning = decision.warning || ''
+    const screenIndex = sanitizeScreenIndex(params.screen)
+    shot = await uiaProvider.captureDisplayDataUrl(
+      screenIndex === null ? undefined : screenIndex,
+      { preferForeground: true }
+    )
+    if (shot.ok === true && typeof shot.display === 'number') {
+      label = t('displayLabel', shot.display + 1)
+    }
+  }
+  if (!shot || shot.ok !== true) {
+    return {
+      tool: toolName,
+      instruction: `Could not capture the target: ${(shot && shot.error) || 'unknown error'}`,
+    }
+  }
+  const res = await uiaProvider.describeImage(question, shot.dataUrl)
+  if (res.ok) {
+    return {
+      tool: toolName,
+      instruction: `Screen (${label || 'unknown'}):\n${res.text}${captureWarning ? `\nNote: ${captureWarning}` : ''}`,
+    }
+  }
+  if (res.unavailable) {
+    return {
+      tool: toolName,
+      instruction: 'No vision-capable model is active right now, so I cannot see screenshots. The accessibility tree (desktop_snapshot) still works for normal programs.',
+    }
+  }
+  return { tool: toolName, instruction: `Could not describe the screen: ${res.error}` }
+}
+
+async function handleDesktopScreenshot(ctx: ToolContext): Promise<ToolResult> {
+  const { toolName, params, content, momai } = ctx
+  if (!uiaProvider.isSupported()) {
+    return { tool: toolName, instruction: DESKTOP_NOT_SUPPORTED_MSG }
+  }
+  const scope = resolveCaptureScope(params.scope, Boolean(String(params.app || '').trim()))
+  const base = capturesBaseDir()
+  if (!base) {
+    return {
+      tool: toolName,
+      instruction: 'Cannot save captures: the extension data directory is unavailable.',
+    }
+  }
+  const saved: Array<{ path?: string; label: string; kind: string; display?: number }> = []
+  const failed: Array<{ label: string; error: string }> = []
+  const captureSettings = await desktopRuns.loadSettings(momai)
+  let captureWarning = ''
+  /* Allowlist gate for whole-screen captures: checked before any capture,
+     for both the 'all' and single-display scopes. */
+  if (scope !== 'window') {
+    const activeApp = hasAppAllowlist(captureSettings) ? await detectActiveAppName() : ''
+    const decision = captureAllowlistDecision(captureSettings, { scope, activeApp })
+    if (!decision.allowed) return { tool: toolName, instruction: String(decision.error || 'Capture denied by the allowed list.') }
+    captureWarning = decision.warning || ''
+  }
+  try {
+    await fsp.mkdir(base, { recursive: true })
+    await pruneCapturesThrottled()
+    if (scope === 'window') {
+      const app = String(params.app || '').trim()
+      if (!app) {
+        return {
+          tool: toolName,
+          instruction: 'scope "window" needs app: the program name or window title to capture.',
+        }
+      }
       const target = await findCaptureWindow(app)
       if (!target) {
         return {
           tool: toolName,
-          instruction: `No open window matches "${app}". Check the program name, or open it first with desktop_launch.`,
+          instruction: `No open window matches "${app}". Open the program first (desktop_launch) or check the name.`,
         }
       }
-      const decision = captureAllowlistDecision(describeSettings, {
+      const decision = captureAllowlistDecision(captureSettings, {
         scope: 'window',
         app: target.app || app,
       })
-      if (!decision.allowed) return { tool: toolName, instruction: decision.error }
-      label = stepContext(target.app, target.title) || app
-      shot = await uiaProvider.captureWindowDataUrl(target.hwnd)
-    } else {
-      const activeApp = hasAppAllowlist(describeSettings) ? await detectActiveAppName() : ''
-      const decision = captureAllowlistDecision(describeSettings, { scope: 'display', activeApp })
-      if (!decision.allowed) return { tool: toolName, instruction: decision.error }
-      captureWarning = decision.warning || ''
-      const screenIndex = sanitizeScreenIndex(params.screen)
-      shot = await uiaProvider.captureDisplayDataUrl(
-        screenIndex === null ? undefined : screenIndex,
-        { preferForeground: true }
+      if (!decision.allowed) return { tool: toolName, instruction: String(decision.error || 'Capture denied by the allowed list.') }
+      const label = stepContext(target.app, target.title) || app
+      const file = captureFileName(new Date(), 'win', nextCaptureToken())
+      const res = await uiaProvider.captureWindowToFile(
+        target.hwnd,
+        path.join(base, file),
+        CAPTURE_POLICY
       )
-      if (shot.ok === true && typeof shot.display === 'number') {
-        label = t('displayLabel', shot.display + 1)
-      }
-    }
-    if (!shot || shot.ok !== true) {
-      return {
-        tool: toolName,
-        instruction: `Could not capture the target: ${(shot && shot.error) || 'unknown error'}`,
-      }
-    }
-    const res = await uiaProvider.describeImage(question, shot.dataUrl)
-    if (res.ok) {
-      return {
-        tool: toolName,
-        instruction: `Screen (${label || 'unknown'}):\n${res.text}${captureWarning ? `\nNote: ${captureWarning}` : ''}`,
-      }
-    }
-    if (res.unavailable) {
-      return {
-        tool: toolName,
-        instruction: 'No vision-capable model is active right now, so I cannot see screenshots. The accessibility tree (desktop_snapshot) still works for normal programs.',
-      }
-    }
-    return { tool: toolName, instruction: `Could not describe the screen: ${res.error}` }
-  }
-
-  /* ── desktop_screenshot: capture scope → image files on disk ──
-     Prints are attachments: the call only writes files and returns their
-     absolute paths. Showing them is desktop_show_image's job. ── */
-  if (toolName === 'desktop_screenshot') {
-    if (!uiaProvider.isSupported()) {
-      return { tool: toolName, instruction: DESKTOP_NOT_SUPPORTED_MSG }
-    }
-    const scope = resolveCaptureScope(params.scope, Boolean(String(params.app || '').trim()))
-    const base = capturesBaseDir()
-    if (!base) {
-      return {
-        tool: toolName,
-        instruction: 'Cannot save captures: the extension data directory is unavailable.',
-      }
-    }
-    const saved = []
-    const failed = []
-    const captureSettings = await desktopRuns.loadSettings(momai)
-    let captureWarning = ''
-    try {
-      await fs.promises.mkdir(base, { recursive: true })
-      pruneCaptures()
-      if (scope === 'window') {
-        const app = String(params.app || '').trim()
-        if (!app) {
-          return {
-            tool: toolName,
-            instruction: 'scope "window" needs app: the program name or window title to capture.',
-          }
-        }
-        const target = await findCaptureWindow(app)
-        if (!target) {
-          return {
-            tool: toolName,
-            instruction: `No open window matches "${app}". Open the program first (desktop_launch) or check the name.`,
-          }
-        }
-        const decision = captureAllowlistDecision(captureSettings, {
-          scope: 'window',
-          app: target.app || app,
-        })
-        if (!decision.allowed) return { tool: toolName, instruction: decision.error }
-        const label = stepContext(target.app, target.title) || app
-        const file = captureFileName(new Date(), 'win', nextCaptureToken())
-        const res = await uiaProvider.captureWindowToFile(
-          target.hwnd,
-          path.join(base, file),
-          CAPTURE_POLICY
-        )
-        if (res.ok === true) {
-          saved.push({ path: res.path, label, kind: 'window' })
-        } else {
-          failed.push({ label, error: String(res.error || 'capture failed') })
-        }
-      } else if (scope === 'all') {
-        const activeApp = hasAppAllowlist(captureSettings) ? await detectActiveAppName() : ''
-        const decision = captureAllowlistDecision(captureSettings, { scope: 'all', activeApp })
-        if (!decision.allowed) return { tool: toolName, instruction: decision.error }
-        captureWarning = decision.warning || ''
-        const displays = await uiaProvider.listDisplays()
-        if (displays.length === 0) {
-          const file = captureFileName(new Date(), 'd1', nextCaptureToken())
-          const res = await uiaProvider.captureDisplayToFile(path.join(base, file), CAPTURE_POLICY)
-          if (res.ok === true) saved.push({ path: res.path, label: t('displayLabel', 1), kind: 'display' })
-          else failed.push({ label: t('displayLabel', 1), error: String(res.error || 'capture failed') })
-        }
-        for (let i = 0; i < displays.length; i++) {
-          const file = captureFileName(new Date(), `d${i + 1}`, nextCaptureToken())
-          const res = await uiaProvider.captureDisplayToFile(path.join(base, file), {
-            screen: i,
-            ...CAPTURE_POLICY,
-          })
-          if (res.ok === true) {
-            saved.push({ path: res.path, label: t('displayLabel', i + 1), kind: 'display', display: i })
-          } else {
-            failed.push({ label: t('displayLabel', i + 1), error: String(res.error || 'capture failed') })
-          }
-        }
+      if (res.ok === true) {
+        saved.push({ path: res.path, label, kind: 'window' })
       } else {
-        const activeApp = hasAppAllowlist(captureSettings) ? await detectActiveAppName() : ''
-        const decision = captureAllowlistDecision(captureSettings, { scope: 'display', activeApp })
-        if (!decision.allowed) return { tool: toolName, instruction: decision.error }
-        captureWarning = decision.warning || ''
-        const screenIndex = sanitizeScreenIndex(params.screen)
-        const index = screenIndex === null ? 0 : screenIndex
-        const file = captureFileName(new Date(), `d${index + 1}`, nextCaptureToken())
+        failed.push({ label, error: String(res.error || 'capture failed') })
+      }
+    } else if (scope === 'all') {
+      const displays = await uiaProvider.listDisplays()
+      if (displays.length === 0) {
+        const file = captureFileName(new Date(), 'd1', nextCaptureToken())
+        const res = await uiaProvider.captureDisplayToFile(path.join(base, file), CAPTURE_POLICY)
+        if (res.ok === true) saved.push({ path: res.path, label: t('displayLabel', 1), kind: 'display' })
+        else failed.push({ label: t('displayLabel', 1), error: String(res.error || 'capture failed') })
+      }
+      const shots = await mapWithConcurrency(displays, MAX_PARALLEL_DISPLAY_CAPTURES, async (_display, i) => {
+        const file = captureFileName(new Date(), `d${i + 1}`, nextCaptureToken())
         const res = await uiaProvider.captureDisplayToFile(path.join(base, file), {
-          ...(screenIndex === null ? {} : { screen: screenIndex }),
-          preferForeground: true,
+          screen: i,
           ...CAPTURE_POLICY,
         })
-        if (res.ok === true) {
-          const shotIndex = typeof res.display === 'number' ? res.display : index
-          saved.push({ path: res.path, label: t('displayLabel', shotIndex + 1), kind: 'display', display: shotIndex })
+        return { i, res }
+      })
+      for (const { i, res } of shots) {
+        if (res && res.ok === true) {
+          saved.push({ path: res.path, label: t('displayLabel', i + 1), kind: 'display', display: i })
         } else {
-          failed.push({ label: t('displayLabel', index + 1), error: String(res.error || 'capture failed') })
+          failed.push({ label: t('displayLabel', i + 1), error: String((res && res.error) || 'capture failed') })
         }
       }
-    } catch (err) {
-      return {
-        tool: toolName,
-        instruction: `Could not save the capture: ${err && err.message ? err.message : String(err)}`,
+    } else {
+      const screenIndex = sanitizeScreenIndex(params.screen)
+      const index = screenIndex === null ? 0 : screenIndex
+      const file = captureFileName(new Date(), `d${index + 1}`, nextCaptureToken())
+      const res = await uiaProvider.captureDisplayToFile(path.join(base, file), {
+        ...(screenIndex === null ? {} : { screen: screenIndex }),
+        preferForeground: true,
+        ...CAPTURE_POLICY,
+      })
+      if (res.ok === true) {
+        const shotIndex = typeof res.display === 'number' ? res.display : index
+        saved.push({ path: res.path, label: t('displayLabel', shotIndex + 1), kind: 'display', display: shotIndex })
+      } else {
+        failed.push({ label: t('displayLabel', index + 1), error: String(res.error || 'capture failed') })
       }
     }
-    if (saved.length === 0) {
-      return {
-        tool: toolName,
-        instruction: JSON.stringify({
-          ok: false,
-          error: (failed[0] && failed[0].error) || 'capture failed',
-          failed,
-          ...(captureWarning ? { warning: captureWarning } : {}),
-        }),
-      }
+  } catch (err) {
+    return {
+      tool: toolName,
+      instruction: `Could not save the capture: ${errorMessage(err)}`,
     }
+  }
+  if (saved.length === 0) {
     return {
       tool: toolName,
       instruction: JSON.stringify({
-        ok: true,
-        scope,
-        saved: saved.map((item) => ({
-          path: item.path,
-          label: item.label,
-          kind: item.kind,
-          display: item.display,
-        })),
+        ok: false,
+        error: (failed[0] && failed[0].error) || 'capture failed',
         failed,
         ...(captureWarning ? { warning: captureWarning } : {}),
-        hint: 'Images are saved on disk. Show them to the user with desktop_show_image, or pass a path to another tool that accepts a file (e-mail attachments, documents, media).',
       }),
     }
   }
+  return {
+    tool: toolName,
+    instruction: JSON.stringify({
+      ok: true,
+      scope,
+      saved: saved.map((item) => ({
+        path: item.path,
+        label: item.label,
+        kind: item.kind,
+        display: item.display,
+      })),
+      failed,
+      ...(captureWarning ? { warning: captureWarning } : {}),
+      hint: 'Images are saved on disk. Show them to the user with desktop_show_image, or pass a path to another tool that accepts a file (e-mail attachments, documents, media).',
+    }),
+  }
+}
 
-  /* ── desktop_show_image: show captured image files to the USER in chat ── */
-  if (toolName === 'desktop_show_image') {
-    const rawPaths = Array.isArray(params.paths)
-      ? params.paths
-      : params.paths !== undefined && params.paths !== null && params.paths !== ''
-        ? [params.paths]
-        : []
-    if (rawPaths.length === 0) {
-      return {
-        tool: toolName,
-        instruction: 'Give me paths: ["<capture path>", ...] — the paths returned by desktop_screenshot.',
-      }
-    }
-    const base = capturesBaseDir()
-    const shown = []
-    const missing = []
-    const dropped = rawPaths.slice(MAX_SHOW_IMAGES).map((raw) => String(raw))
-    for (const raw of rawPaths.slice(0, MAX_SHOW_IMAGES)) {
-      const resolved = resolveImagePath(raw, base)
-      if (resolved.ok !== true) {
-        missing.push({ path: String(raw), error: resolved.error })
-        continue
-      }
-      const image = await readCaptureDataUrl(resolved.path)
-      if (image.ok !== true) {
-        missing.push({ path: resolved.path, error: image.error })
-        continue
-      }
-      shown.push({ path: resolved.path, label: path.basename(resolved.path), dataUrl: image.dataUrl })
-    }
-    const truncation = {
-      dropped,
-      truncated: dropped.length > 0,
-    }
-    if (shown.length === 0) {
-      return {
-        tool: toolName,
-        instruction: JSON.stringify({
-          ok: false,
-          error: 'No image could be shown.',
-          missing,
-          ...truncation,
-        }),
-      }
-    }
+async function handleDesktopShowImage(ctx: ToolContext): Promise<ToolResult> {
+  const { toolName, params, content, momai } = ctx
+  const rawPaths = Array.isArray(params.paths)
+    ? params.paths
+    : params.paths !== undefined && params.paths !== null && params.paths !== ''
+      ? [params.paths]
+      : []
+  if (rawPaths.length === 0) {
     return {
       tool: toolName,
-      structuredResponse: buildImageCardPayload(
-        params.title,
-        shown.map((item) => ({ url: item.dataUrl, label: item.label }))
-      ),
+      instruction: 'Give me paths: ["<capture path>", ...] - the paths returned by desktop_screenshot.',
+    }
+  }
+  const base = capturesBaseDir()
+  const shown = []
+  const missing = []
+  const dropped = rawPaths.slice(MAX_SHOW_IMAGES).map((raw: unknown) => String(raw))
+  const truncation = {
+    dropped,
+    truncated: dropped.length > 0,
+  }
+  for (const raw of rawPaths.slice(0, MAX_SHOW_IMAGES)) {
+    const resolved = resolveImagePath(raw, base)
+    if (resolved.ok !== true || !resolved.path) {
+      missing.push({ path: String(raw), error: resolved.error || 'Empty image path' })
+      continue
+    }
+    const image = await readCaptureDataUrl(resolved.path as string)
+    if (image.ok !== true) {
+      missing.push({ path: resolved.path as string, error: image.error })
+      continue
+    }
+    shown.push({ path: resolved.path, label: path.basename(resolved.path), dataUrl: image.dataUrl })
+  }
+  if (shown.length === 0) {
+    return {
+      tool: toolName,
       instruction: JSON.stringify({
-        ok: true,
-        shown: shown.map((item) => item.path),
+        ok: false,
+        error: 'No image could be shown.',
         missing,
         ...truncation,
       }),
     }
   }
+  return {
+    tool: toolName,
+    structuredResponse: buildImageCardPayload(
+      params.title,
+      shown.map((item) => ({ url: item.dataUrl, label: item.label }))
+    ),
+    instruction: JSON.stringify({
+      ok: true,
+      shown: shown.map((item) => item.path),
+      missing,
+      ...truncation,
+    }),
+  }
+}
 
-  /* ── Everything below needs Windows UI Automation ── */
+async function handleDesktopAct(ctx: ToolContext): Promise<ToolResult> {
+  const { toolName, params, content, momai } = ctx
+  /* Everything below needs Windows UI Automation */
   if (!uiaProvider.isSupported()) {
     return { tool: toolName, instruction: DESKTOP_NOT_SUPPORTED_MSG }
   }
+  /* Small models often send the array as a JSON string: accept both. */
+  let steps = params.steps
+  if (typeof steps === 'string') {
+    try {
+      steps = JSON.parse(steps)
+    } catch (err) {
+      void debugLog(`desktop_act steps JSON parse failed: ${errorText(err)}`, momai)
+      steps = []
+    }
+  }
+  if (steps && typeof steps === 'object' && !Array.isArray(steps)) steps = [steps]
+  if (!Array.isArray(steps)) steps = []
+  if (steps.length === 0 || steps.length > 100) {
+    return { tool: toolName, instruction: 'Give me steps: [{op:"launch"|"click"|"type"|"press"|"wait", ...}]. Max 100 steps.' }
+  }
+  if (!uiaProvider.isSupported()) {
+    return { tool: toolName, instruction: DESKTOP_NOT_SUPPORTED_MSG }
+  }
+  const objective = String(params.objective || content || 'Desktop task').slice(0, MAX_OBJECTIVE_LENGTH)
+  let activeRun = desktopRuns.latestActiveRun()
+  const runFresh = isRunFresh(activeRun)
+  /* Normalize before creating the run and before enforcing the cap:
+     calculator scoping reads the bound app of a continuing run, and
+     select/scroll expansion must count against the 100-step ceiling. */
+  steps = normalizeCalculatorSteps(steps, { appName: runFresh ? activeRun.snapshotApp : undefined })
+  steps = normalizeSelectScrollSteps(steps)
+  if (steps.length === 0 || steps.length > 100) {
+    return { tool: toolName, instruction: 'Give me steps: [{op:"launch"|"click"|"type"|"press"|"wait", ...}]. Max 100 steps after expanding select/scroll.' }
+  }
+  let run = runFresh ? activeRun : desktopRuns.createRun(objective)
+  if (!run.objective) run.objective = objective
+  const actSettings = await desktopRuns.loadSettings(momai)
+  const recordFrames = resolveRecordFrames(actSettings, params)
+  const actAllowForeground = isForegroundConsent(params.allowForeground)
+  const outcomes: string[] = []
+  let aborted = false
+  let attempted = false
+  let stopRecorded = false
+  let timeoutRecorded = false
+  let actionCount = 0
+  const maxActions = actSettings.maxSteps > 0 ? actSettings.maxSteps : 50
+  const maxRunMs = actSettings.maxRunMinutes > 0 ? actSettings.maxRunMinutes * 60000 : 0
+  const runStartedAt = Date.parse(run.createdAt) || Date.now()
+  /* DONE is only reported when every step really executed: anything
+     skipped (or failed) makes the task INCOMPLETE, never DONE. */
+  const markSkipped = (msg: string) => {
+    outcomes.push(msg)
+    aborted = true
+  }
+  const currentRunStatus = (): string => {
+    let fresh: any = null
+    try {
+      fresh = typeof desktopRuns.getRun === 'function' ? desktopRuns.getRun(run.id) : null
+    } catch {
+      fresh = null
+    }
+    return String((fresh || run).status || '')
+  }
+  /* T7 stop predicate, narrowed to the finished statuses the runs store
+     actually uses: an absent status (fresh/mock runs) is not a stop. */
+  const isActStopped = (): boolean => {
+    if (aborted) return true
+    const status = currentRunStatus()
+    return status === 'stopped' || status === 'error' || status === 'done'
+  }
+  const recordExternalStop = () => {
+    if (stopRecorded) return
+    stopRecorded = true
+    aborted = true
+    const status = currentRunStatus()
+    outcomes.push(status === 'stopped' ? 'run stopped by user' : `run already ${status || 'finished'}`)
+  }
+  const recordTimeout = () => {
+    if (timeoutRecorded) return
+    timeoutRecorded = true
+    desktopRuns.finishRun(run.id, 'stopped')
+    desktopRuns.appendStep(run.id, { kind: 'error', label: `Limite de tempo (${actSettings.maxRunMinutes} min)` })
+    outcomes.push(`limite de tempo atingido (${actSettings.maxRunMinutes} min) — run encerrada`)
+  }
+  /* Single abort check used at the loop top and inside every wait/retry:
+     stop_run flips the shared run status, and a wall-clock limit can fire
+     during a long wait just as well as between steps. */
+  const checkRunAbort = (): boolean => {
+    if (stopRecorded || timeoutRecorded) return true
+    const status = currentRunStatus()
+    if (status === 'stopped' || status === 'error' || status === 'done') {
+      recordExternalStop()
+      return true
+    }
+    if (maxRunMs > 0 && Date.now() - runStartedAt > maxRunMs) {
+      recordTimeout()
+      return true
+    }
+    return false
+  }
+  const actSleep = async (ms: number): Promise<boolean> => {
+    const end = Date.now() + Math.max(0, Number(ms) || 0)
+    while (true) {
+      if (checkRunAbort()) return false
+      const remaining = end - Date.now()
+      if (remaining <= 0) break
+      await sleepMs(Math.min(50, remaining))
+    }
+    return !checkRunAbort()
+  }
+  /* Loop guard: the same plan failing identically twice already proved it
+     doesn't work — refuse a third identical run so rounds aren't burned
+     in a loop. Successes and different plans reset the count. */
+  const callSig = actCallSignature(objective, steps, {
+    app: run.snapshotApp,
+    hwnd: run.targetHwnd,
+  })
+  const repeatCheck = shouldBlockActRepeat(run.actHistory, callSig)
+  if (repeatCheck.blocked) {
+    return {
+      tool: toolName,
+      instruction: `Same sequence already failed ${repeatCheck.fails} times identically — refusing to burn more rounds on it. Change the plan instead: different element names (confirm with desktop_snapshot first), a different order, or fewer steps (type once and move with Tab/Enter instead of clicking field by field). Don't repeat this step sequence.`,
+    }
+  }
 
-  /* ── desktop_act: whole multi-step task in ONE call ──
-     The model derails when a task needs 5+ round-trips (it stops mid-way
-     and explains instead of acting). This op runs the full sequence
-     server-side with settle waits and retries: launch → click names →
-     type, resolving every name against a fresh snapshot. */
-  if (toolName === 'desktop_act') {
-    /* Small models often send the array as a JSON string: accept both. */
-    let steps = params.steps
-    if (typeof steps === 'string') {
-      try {
-        steps = JSON.parse(steps)
-      } catch (err) {
-        void debugLog(`desktop_act steps JSON parse failed: ${errorText(err)}`, momai)
-        steps = []
-      }
-    }
-    if (steps && typeof steps === 'object' && !Array.isArray(steps)) steps = [steps]
-    if (!Array.isArray(steps)) steps = []
-    if (steps.length === 0 || steps.length > 100) {
-      return { tool: toolName, instruction: 'Give me steps: [{op:"launch"|"click"|"type"|"press"|"wait", ...}]. Max 100 steps.' }
-    }
-    if (!uiaProvider.isSupported()) {
-      return { tool: toolName, instruction: DESKTOP_NOT_SUPPORTED_MSG }
-    }
-    const objective = String(params.objective || content || 'Desktop task').slice(0, 200)
-    let activeRun = desktopRuns.latestActiveRun()
-    const runFresh = activeRun && Date.now() - Date.parse(activeRun.updatedAt) < 10 * 60 * 1000
-    /* Normalize before creating the run and before enforcing the cap:
-       calculator scoping reads the bound app of a continuing run, and
-       select/scroll expansion must count against the 100-step ceiling. */
-    steps = normalizeCalculatorSteps(steps, { appName: runFresh ? activeRun.snapshotApp : undefined })
-    steps = normalizeSelectScrollSteps(steps)
-    if (steps.length === 0 || steps.length > 100) {
-      return { tool: toolName, instruction: 'Give me steps: [{op:"launch"|"click"|"type"|"press"|"wait", ...}]. Max 100 steps after expanding select/scroll.' }
-    }
-    let run = runFresh ? activeRun : desktopRuns.createRun(objective)
-    if (!run.objective) run.objective = objective
-    const actSettings = await desktopRuns.loadSettings(momai)
-    const recordFrames = resolveRecordFrames(actSettings, params)
-    const actAllowForeground = isForegroundConsent(params.allowForeground)
-    const outcomes = []
-    let aborted = false
-    let attempted = false
-    let stopRecorded = false
-    let timeoutRecorded = false
-    let actionCount = 0
-    const maxActions = actSettings.maxSteps > 0 ? actSettings.maxSteps : 50
-    const maxRunMs = actSettings.maxRunMinutes > 0 ? actSettings.maxRunMinutes * 60000 : 0
-    const runStartedAt = Date.parse(run.createdAt) || Date.now()
-    /* DONE is only reported when every step really executed: anything
-       skipped (or failed) makes the task INCOMPLETE, never DONE. */
-    const markSkipped = (msg) => {
-      outcomes.push(msg)
-      aborted = true
-    }
-    const recordExternalStop = () => {
-      if (stopRecorded) return
-      stopRecorded = true
-      aborted = true
-      outcomes.push(run.status === 'stopped' ? 'run stopped by user' : `run already ${String(run.status || 'finished')}`)
-    }
-    const recordTimeout = () => {
-      if (timeoutRecorded) return
-      timeoutRecorded = true
-      aborted = true
-      desktopRuns.finishRun(run.id, 'stopped')
-      desktopRuns.appendStep(run.id, { kind: 'error', label: `Limite de tempo (${actSettings.maxRunMinutes} min)` })
-      outcomes.push(`limite de tempo atingido (${actSettings.maxRunMinutes} min) — run encerrada`)
-    }
-    /* Single abort check used at the loop top and inside every wait/retry:
-       stop_run flips the shared run status, and a wall-clock limit can fire
-       during a long wait just as well as between steps. */
-    const checkRunAbort = () => {
-      if (stopRecorded || timeoutRecorded) return true
-      if (run.status === 'stopped' || run.status === 'error' || run.status === 'done') {
-        recordExternalStop()
-        return true
-      }
-      if (maxRunMs > 0 && Date.now() - runStartedAt > maxRunMs) {
-        recordTimeout()
-        return true
-      }
-      return false
-    }
-    const actSleep = async (ms) => {
-      const end = Date.now() + Math.max(0, Number(ms) || 0)
-      while (true) {
-        if (checkRunAbort()) return false
-        const remaining = end - Date.now()
-        if (remaining <= 0) break
-        await sleepMs(Math.min(50, remaining))
-      }
-      return !checkRunAbort()
-    }
-    /* Loop guard: the same plan failing identically twice already proved it
-       doesn't work — refuse a third identical run so rounds aren't burned
-       in a loop. Successes and different plans reset the count. */
-    const callSig = actCallSignature(objective, steps, {
-      app: run.snapshotApp,
-      hwnd: run.targetHwnd,
-    })
-    const repeatCheck = shouldBlockActRepeat(run.actHistory, callSig)
-    if (repeatCheck.blocked) {
-      return {
-        tool: toolName,
-        instruction: `Same sequence already failed ${repeatCheck.fails} times identically — refusing to burn more rounds on it. Change the plan instead: different element names (confirm with desktop_snapshot first), a different order, or fewer steps (type once and move with Tab/Enter instead of clicking field by field). Don't repeat this step sequence.`,
-      }
-    }
-
-    async function actSnapshot(scope, settings?) {
-      let best = null
-      const boundHwnd = scope === 'desktop' ? 0 : normalizeHwnd(run.targetHwnd)
-      for (let attempt = 0; attempt < 3; attempt++) {
+  async function actSnapshot(scope: string, settingsOrDeadline?: unknown, deadlineOverride?: number): Promise<any> {
+    let best: any = null
+    const boundHwnd = scope === 'desktop' ? 0 : normalizeHwnd(run.targetHwnd)
+    const settings = settingsOrDeadline && typeof settingsOrDeadline === 'object'
+      ? (settingsOrDeadline as Record<string, any>)
+      : undefined
+    const deadlineArg = typeof settingsOrDeadline === 'number' ? settingsOrDeadline : deadlineOverride
+    const deadline = deadlineArg && deadlineArg > 0
+      ? Math.min(deadlineArg, Date.now() + ACT_SNAPSHOT_DEADLINE_MS)
+      : Date.now() + ACT_SNAPSHOT_DEADLINE_MS
+    for (let attempt = 0; attempt < ACT_SNAPSHOT_ATTEMPTS; attempt++) {
+      if (checkRunAbort()) return best
+      if (isPastDeadline(deadline) || isActStopped()) break
+      if (attempt > 0) {
+        if (isPastDeadline(deadline) || isActStopped()) break
+        await sleepMs(ACT_SNAPSHOT_RETRY_MS, { deadline, shouldAbort: isActStopped })
         if (checkRunAbort()) return best
-        if (attempt > 0 && !(await actSleep(800))) return best
-        try {
-          const dump = await uiaProvider.dumpTree(scope === 'desktop' ? 'desktop' : 'active', boundHwnd)
-          if (dump && dump.ok === true && Array.isArray(dump.nodes) && dump.nodes.length >= 3) {
-            const appName = String(dump.appName || '')
-            const windowTitle = String(dump.windowTitle || '')
-            const hwnd = normalizeHwnd(dump.hwnd)
-            if (settings && !desktopRuns.isAppAllowed(settings, appName)) {
-              return { blocked: true, appName, windowTitle, hwnd, snapshot: null, id: null, boundStale: dump.boundStale === true }
-            }
-            const assigned = uiaNodes.assignRefs(dump.nodes, { maxNodes: 120, maxDepth: 8 })
-            const snapshot = {
-              nodes: assigned.nodes,
-              truncated: assigned.truncated || dump.truncated === true,
-              totalSeen: assigned.totalSeen,
-              appName,
-              windowTitle,
-              hwnd,
-              scope: scope === 'desktop' ? 'desktop' : 'active',
-            }
-            const id = desktopRuns.putSnapshot(snapshot)
-            run.snapshotId = id
-            if (snapshot.appName) run.snapshotApp = snapshot.appName
-            if (snapshot.windowTitle) run.snapshotTitle = snapshot.windowTitle
-            const result = { snapshot, id, boundStale: dump.boundStale === true }
-            /* A stale binding means the bound window is gone: drop it so
-               later steps fall back to the foreground, and let the caller
-               say relaunch is appropriate. */
-            if (result.boundStale) run.targetHwnd = 0
-            /* Prefer snapshots carrying app identity (cold-start dumps can
-               come back anonymous): keep trying while attempts remain. */
-            if (scope !== 'active' || snapshot.appName) return result
-            best = best || result
-          }
-        } catch (err) {
-          void debugLog(`actSnapshot failed (scope=${scope}, attempt=${attempt}): ${errorText(err)}`, momai)
-        }
       }
-      return best
-    }
-
-    async function actInvoke(payload) {
+      if (isPastDeadline(deadline) || isActStopped()) break
       try {
-        return await uiaProvider.invokeAction(payload)
-      } catch (err) {
-        return { ok: false, error: errorText(err) }
+        const dump = await uiaProvider.dumpTree(scope === 'desktop' ? 'desktop' : 'active', boundHwnd)
+        if (dump && dump.ok === true && Array.isArray(dump.nodes) && dump.nodes.length >= 3) {
+          const appName = String(dump.appName || '')
+          const windowTitle = String(dump.windowTitle || '')
+          const hwnd = normalizeHwnd(dump.hwnd)
+          if (settings && !desktopRuns.isAppAllowed(settings, appName)) {
+            return { blocked: true, appName, windowTitle, hwnd, snapshot: null, id: null, boundStale: dump.boundStale === true }
+          }
+          const assigned = uiaNodes.assignRefs(dump.nodes, { maxNodes: SNAPSHOT_MAX_NODES, maxDepth: SNAPSHOT_MAX_DEPTH })
+          const snapshot = {
+            nodes: assigned.nodes,
+            truncated: assigned.truncated || dump.truncated === true,
+            totalSeen: assigned.totalSeen,
+            appName,
+            windowTitle,
+            hwnd,
+            scope: scope === 'desktop' ? 'desktop' : 'active',
+          }
+          const id = desktopRuns.putSnapshot(snapshot)
+          run.snapshotId = id
+          if (snapshot.appName) run.snapshotApp = snapshot.appName
+          if (snapshot.windowTitle) run.snapshotTitle = snapshot.windowTitle
+          const result = { snapshot, id, boundStale: dump.boundStale === true }
+          /* A stale binding means the bound window is gone: drop it so
+             later steps fall back to the foreground, and let the caller
+             say relaunch is appropriate. */
+          if (result.boundStale) run.targetHwnd = 0
+          /* Prefer snapshots carrying app identity (cold-start dumps can
+             come back anonymous): keep trying while attempts remain. */
+          if (scope !== 'active' || snapshot.appName) return result
+          best = best || result
+        }
+      } catch {
+        /* retry */
       }
     }
+    return best
+  }
 
-    /* Resolves a name against fresh trees, one merged find+act process
-       per try: 1. name + role, 2. name only (role can mismatch across
-       locales). Never quits after 1 miss. Scoped to the bound window when
-       the run has one, so user clicks elsewhere don't hijack the task. */
-    type ActNameResult =
-      | { ok: true; label: string; snapshotId: string | null; rebound: boolean; stale: boolean; refocused: boolean; delivery: string; method: string; blockedApp?: string }
-      | { ok: false; error: string; stale?: boolean }
-    async function actOnName(op, name, role, extra, allowForeground): Promise<ActNameResult> {
-      const invokeOpts = extra && typeof extra === 'object' ? { ...extra } : {}
-      const boundHwnd = normalizeHwnd(run.targetHwnd)
-      /* Background-only contract: when the guardrails forbid the
-         foreground without consent, the script reports
-         background_unavailable instead of moving the mouse or typing. */
-      const treeFlag = foregroundPayloadFlag(actSettings, allowForeground === true)
-      async function attemptMerged(round, hwnd) {
-        try {
-          return await uiaProvider.actOnTree({
-            findName: round.name,
-            findRole: round.role,
-            action: op,
-            ...(hwnd ? { hwnd } : {}),
-            ...treeFlag,
-            ...invokeOpts,
-          })
-        } catch (err) {
-          return { ok: false, error: errorText(err) }
-        }
+  async function actInvoke(payload: Record<string, any>) {
+    try {
+      return await uiaProvider.invokeAction(payload)
+    } catch (err) {
+      return { ok: false, error: errorMessage(err) }
+    }
+  }
+
+  /* Resolves a name against fresh trees, one merged find+act process
+     per try: 1. name + role, 2. name only (role can mismatch across
+     locales). Never quits after 1 miss. Scoped to the bound window when
+     the run has one, so user clicks elsewhere don't hijack the task. */
+  type ActNameResult =
+    | { ok: true; label: string; snapshotId: string | null; rebound: boolean; stale: boolean; refocused: boolean; delivery: string; method: string; blockedApp?: string }
+    | { ok: false; error: string; stale?: boolean }
+  async function actOnName(op: string, name: string, role: unknown, extra: unknown, allowForeground: unknown, deadlineOverride?: number): Promise<ActNameResult> {
+    const invokeOpts = extra && typeof extra === 'object' ? { ...extra } : {}
+    const boundHwnd = normalizeHwnd(run.targetHwnd)
+    const deadline = deadlineOverride && deadlineOverride > 0
+      ? Math.min(deadlineOverride, Date.now() + ACT_NAME_DEADLINE_MS)
+      : Date.now() + ACT_NAME_DEADLINE_MS
+    /* Background-only contract: when the guardrails forbid the
+       foreground without consent, the script reports
+       background_unavailable instead of moving the mouse or typing. */
+    const treeFlag = foregroundPayloadFlag(actSettings, allowForeground === true)
+    async function attemptMerged(round: { name: string; role?: unknown }, hwnd: number) {
+      try {
+        return await uiaProvider.actOnTree({
+          findName: round.name,
+          findRole: round.role,
+          action: op,
+          ...(hwnd ? { hwnd } : {}),
+          ...treeFlag,
+          ...invokeOpts,
+        })
+      } catch (err) {
+        return { ok: false, error: errorMessage(err) }
       }
-      const rounds = []
-      if (name) {
-        rounds.push({ name, role })
-        if (role) rounds.push({ name, role: undefined })
-      } else if (role) {
-        rounds.push({ name: '', role })
-      }
-      let lastError = ''
-      let sawStale = false
-      /* Shared success path (binding/rebind bookkeeping lives here so the
-         refocus retry below behaves exactly like a first-try success). */
-      type ActNameSuccess = Extract<ActNameResult, { ok: true }>
-      const handleSuccess = (res): ActNameSuccess => {        /* Capture the bound identity BEFORE ingesting: ingest
-           refreshes run.snapshotApp to the found window. */
-        const boundApp = String(run.snapshotApp || '')
-        const foundHwnd = normalizeHwnd(res.hwnd)
-        const foundApp = String(res.appName || '')
-        const blockedAfter = !!(actSettings && !desktopRuns.isAppAllowed(actSettings, foundApp))
-        const ingested = blockedAfter ? null : ingestReturnedTree(run, res, 'active', 0, actSettings)
-        if (blockedAfter) {
-          return {
-            ok: true,
-            label: res.name || name || role,
-            snapshotId: null,
-            rebound: false,
-            stale: false,
-            refocused: false,
-            delivery: String(res.delivery || ''),
-            method: String(res.method || ''),
-            blockedApp: foundApp || 'unknown',
-          }
-        }
-        let rebound = false
-        let stale = false
-        if (boundHwnd && res.boundStale === true) {
-          /* Bound window is gone: unbind so later steps read the
-             foreground, and report relaunch as appropriate. */
-          run.targetHwnd = 0
-          stale = true
-        } else if (!boundHwnd && foundHwnd) {
-          run.targetHwnd = foundHwnd
-        } else if (shouldRebindWindow(boundApp, foundApp, boundHwnd, foundHwnd)) {
-          run.targetHwnd = foundHwnd
-          rebound = true
-        }
+    }
+    const rounds: Array<{ name: string; role?: unknown }> = []
+    if (name) {
+      rounds.push({ name, role })
+      if (role) rounds.push({ name, role: undefined })
+    } else if (role) {
+      rounds.push({ name: '', role })
+    }
+    let lastError = ''
+    let sawStale = false
+    /* Shared success path (binding/rebind bookkeeping lives here so the
+       refocus retry below behaves exactly like a first-try success). */
+    type ActNameSuccess = Extract<ActNameResult, { ok: true }> & { blockedApp?: string }
+    const handleSuccess = (res: any): ActNameSuccess => {        /* Capture the bound identity BEFORE ingesting: ingest
+         refreshes run.snapshotApp to the found window. */
+      const boundApp = String(run.snapshotApp || '')
+      const foundHwnd = normalizeHwnd(res.hwnd)
+      const foundApp = String(res.appName || '')
+      const blockedAfter = !!(actSettings && !desktopRuns.isAppAllowed(actSettings, foundApp))
+      const ingested = blockedAfter ? null : ingestReturnedTree(run, res, 'active', 0, actSettings)
+      if (blockedAfter) {
         return {
           ok: true,
           label: res.name || name || role,
-          snapshotId: ingested ? ingested.snapshotId : null,
-          rebound,
-          stale,
+          snapshotId: null,
+          rebound: false,
+          stale: false,
           refocused: false,
           delivery: String(res.delivery || ''),
           method: String(res.method || ''),
+          blockedApp: foundApp || 'unknown',
         }
       }
-      for (const round of rounds) {
-        /* Scoped first (bound window survives user focus changes), then
-           foreground retries for windows the app opened meanwhile. The
-           scoped tree is stable, so one attempt is enough there. */
-        const scopes = boundHwnd ? [boundHwnd, 0] : [0]
-        for (const hwnd of scopes) {
-          const tries = hwnd ? 1 : 2
-          for (let attempt = 0; attempt < tries; attempt++) {
-            if (checkRunAbort()) return { ok: false, error: 'run stopped' }
-            const res = await attemptMerged(round, hwnd)
-            if (checkRunAbort()) return { ok: false, error: 'run stopped' }
-            if (res && res.ok === true) return handleSuccess(res)
-            if (res && res.error) lastError = String(res.error)
-            if (res && res.boundStale === true) sawStale = true
-            if (!(await actSleep(700))) return { ok: false, error: 'run stopped' }
-          }
-        }
+      let rebound = false
+      let stale = false
+      if (boundHwnd && res.boundStale === true) {
+        /* Bound window is gone: unbind so later steps read the
+           foreground, and report relaunch as appropriate. */
+        run.targetHwnd = 0
+        stale = true
+      } else if (!boundHwnd && foundHwnd) {
+        run.targetHwnd = foundHwnd
+      } else if (shouldRebindWindow(boundApp, foundApp, boundHwnd, foundHwnd)) {
+        run.targetHwnd = foundHwnd
+        rebound = true
       }
-      /* A stale miss means the bound window closed mid-task: drop the
-         binding now so the hint below (and later steps) relaunch instead
-         of reading a dead handle. Computed after every attempt above. */
-      const dropStaleBinding = () => {
-        if (sawStale && boundHwnd && normalizeHwnd(run.targetHwnd) === boundHwnd) {
-          run.targetHwnd = 0
-          return true
-        }
-        return false
+      return {
+        ok: true,
+        label: res.name || name || role,
+        snapshotId: ingested ? ingested.snapshotId : null,
+        rebound,
+        stale,
+        refocused: false,
+        delivery: String(res.delivery || ''),
+        method: String(res.method || ''),
       }
-      /* Single self-healing pass: when the failure smells like stolen focus
-         (not a wrong name or a gone window), bring the bound window back
-         once and retry scoped — but only with foreground consent, since
-         refocusing steals input. Anything else stops with the real reason. */
-      if (shouldAutoRefocus({ settings: actSettings, consent: allowForeground, hwnd: boundHwnd, error: lastError })) {
-        const refocus = await actInvoke({ action: 'focuswindow', hwnd: boundHwnd })
+    }
+    /* Flatten the rounds/scopes/attempt schedule first so the retry delay is
+       only spent between real attempts (never after the last failure) and
+       the whole call shares one deadline. */
+    const attempts: Array<{ round: { name: string; role?: unknown }; hwnd: number }> = []
+    for (const round of rounds) {
+      /* Scoped first (bound window survives user focus changes), then
+         foreground retries for windows the app opened meanwhile. The
+         scoped tree is stable, so one attempt is enough there. */
+      const scopes = boundHwnd ? [boundHwnd, 0] : [0]
+      for (const hwnd of scopes) {
+        const tries = hwnd ? 1 : 2
+        for (let attempt = 0; attempt < tries; attempt++) attempts.push({ round, hwnd })
+      }
+    }
+    for (let idx = 0; idx < attempts.length; idx++) {
+      if (checkRunAbort()) return { ok: false, error: 'run stopped' }
+      if (isPastDeadline(deadline) || isActStopped()) break
+      const { round, hwnd } = attempts[idx]
+      const res = await attemptMerged(round, hwnd)
+      if (checkRunAbort()) return { ok: false, error: 'run stopped' }
+      if (res && res.ok === true) return handleSuccess(res)
+      if (res && res.error) lastError = String(res.error)
+      if (res && res.boundStale === true) sawStale = true
+      if (idx < attempts.length - 1) {
+        if (isPastDeadline(deadline) || isActStopped()) break
+        await sleepMs(ACT_NAME_RETRY_MS, { deadline, shouldAbort: isActStopped })
         if (checkRunAbort()) return { ok: false, error: 'run stopped' }
-        if (refocus && refocus.ok === true) {
-          for (const round of rounds) {
-            if (checkRunAbort()) return { ok: false, error: 'run stopped' }
-            const res = await attemptMerged(round, boundHwnd)
-            if (checkRunAbort()) return { ok: false, error: 'run stopped' }
-            if (res && res.ok === true) {
-              const out = handleSuccess(res)
-              out.refocused = true
-              return out
-            }
-            if (res && res.error) lastError = String(res.error)
-            if (res && res.boundStale === true) sawStale = true
-            if (!(await actSleep(700))) return { ok: false, error: 'run stopped' }
-          }
-        } else if (refocus && /window_gone/i.test(String(refocus.error || ''))) {
-          run.targetHwnd = 0
-          return { ok: false, error: formatActMissError(name, role, lastError), stale: true }
-        }
       }
-      const wentStale = dropStaleBinding()
-      if (wentStale) return { ok: false, error: formatActMissError(name, role, lastError), stale: true }
-      return { ok: false, error: formatActMissError(name, role, lastError) }
     }
-
-    /* Call-level foreground consent (params.allowForeground): inherently-
-       foreground steps (press/goto/keystroke launch) are refused BEFORE
-       touching input; pattern-first steps run in background-only mode and
-       are judged by the delivery they report. If the provider still reports
-       a foreground delivery, the action already happened: report that
-       honestly instead of claiming it was refused. A run that never
-       attempted anything records no loop-guard history, so retrying it with
-       consent is never blocked. */
-    const foregroundBlocked = () => shouldBlockForeground(actSettings, actAllowForeground)
-    const refuseForegroundStep = (opName, targetName) => {
-      desktopRuns.appendStep(run.id, { kind: 'error', label: `${opName} "${targetName}" refused: foreground not allowed` })
-      outcomes.push(`${opName} "${targetName}": REFUSED (${buildForegroundRefusal(opName, targetName)})`)
-      aborted = true
-    }
-    const reportExecutedForegroundViolation = (opName, targetName) => {
-      desktopRuns.appendStep(run.id, { kind: 'error', label: `${opName} "${targetName}" executed via foreground; aborting after (foreground not allowed)` })
-      outcomes.push(`${opName} "${targetName}": executed via foreground — guardrail violation (foreground not allowed); aborting after`)
-      aborted = true
-    }
-    const reportIfEscalated = (opName, targetName, res) => {
-      if (requiresForegroundEscalation(res) && shouldBlockForeground(actSettings, actAllowForeground)) {
-        reportExecutedForegroundViolation(opName, targetName)
+    /* A stale miss means the bound window closed mid-task: drop the
+       binding now so the hint below (and later steps) relaunch instead
+       of reading a dead handle. Computed after every attempt above. */
+    const dropStaleBinding = () => {
+      if (sawStale && boundHwnd && normalizeHwnd(run.targetHwnd) === boundHwnd) {
+        run.targetHwnd = 0
         return true
       }
       return false
     }
-    /* Allowlist pre-check for every action branch: when the run is bound
-       to a known app, a policy change (or a stale binding) stops the run
-       BEFORE any input instead of after it. Unknown app means pre-launch:
-       the launch verification decides there, so launch skips this. */
-    const refuseIfAppNotAllowed = () => {
-      const app = String(run.snapshotApp || '')
-      if (!app) return false
-      const refusal = checkActAppAllowed(actSettings, app)
-      if (!refusal) return false
-      desktopRuns.appendStep(run.id, { kind: 'error', label: `Step refused: "${app}" not allowed` })
-      outcomes.push(`REFUSED (${refusal})`)
-      aborted = true
-      return true
-    }
-    const reportPostActionAppNotAllowed = (opName, targetName, appName) => {
-      const app = String(appName || 'unknown')
-      desktopRuns.appendStep(run.id, { kind: 'error', label: `${opName} "${targetName}" executed; bound app "${app}" not in allowed list — aborting after` })
-      outcomes.push(`${opName} "${targetName}": executed, then aborted (App "${app}" is not in the allowed list)`)
-      aborted = true
-    }
-    const checkActionLimit = () => {
-      if (actionCount >= maxActions) {
-        outcomes.push(`limite de passos atingido (${maxActions}) — pare aqui`)
-        desktopRuns.appendStep(run.id, { kind: 'error', label: `Limite de passos (${maxActions})` })
-        aborted = true
-        return false
-      }
-      return true
-    }
-    for (let i = 0; i < steps.length && !aborted; i++) {
-      if (checkRunAbort()) break
-      const step = steps[i] && typeof steps[i] === 'object' ? steps[i] : {}
-      const op = String(step.op || '')
-      if (isDesktopActActionOp(op)) {
-        if (!checkActionLimit()) break
-        actionCount++
-      }
-      if (op === 'launch') {
-        const query = String(step.query || '').trim()
-        if (!query) {
-          markSkipped('launch: skipped (empty query)')
-          continue
+    /* Single self-healing pass: when the failure smells like stolen focus
+       (not a wrong name or a gone window), bring the bound window back
+       once and retry scoped — but only with foreground consent, since
+       refocusing steals input. Anything else stops with the real reason. */
+    if (shouldAutoRefocus({ settings: actSettings, consent: allowForeground, hwnd: boundHwnd, error: lastError })
+      && !isPastDeadline(deadline) && !isActStopped()) {
+      const refocus = await actInvoke({ action: 'focuswindow', hwnd: boundHwnd })
+      if (checkRunAbort()) return { ok: false, error: 'run stopped' }
+      if (refocus && refocus.ok === true) {
+        for (let idx = 0; idx < rounds.length; idx++) {
+          if (checkRunAbort()) return { ok: false, error: 'run stopped' }
+          if (isPastDeadline(deadline) || isActStopped()) break
+          const round = rounds[idx]
+          const res = await attemptMerged(round, boundHwnd)
+          if (checkRunAbort()) return { ok: false, error: 'run stopped' }
+          if (res && res.ok === true) {
+            const out = handleSuccess(res)
+            out.refocused = true
+            return out
+          }
+          if (res && res.error) lastError = String(res.error)
+          if (res && res.boundStale === true) sawStale = true
+          if (idx < rounds.length - 1) {
+            if (isPastDeadline(deadline) || isActStopped()) break
+            await sleepMs(ACT_NAME_RETRY_MS, { deadline, shouldAbort: isActStopped })
+            if (checkRunAbort()) return { ok: false, error: 'run stopped' }
+          }
         }
-        attempted = true
-        const safeQuery = sanitizeInlineText(query, 120)
-        const priorApp = String(run.snapshotApp || '')
-        /* A launch starts a new window identity: drop any previous
-           binding so the follow-up snapshot binds fresh. */
+      } else if (refocus && /window_gone/i.test(String(refocus.error || ''))) {
         run.targetHwnd = 0
-        const launchResult = await launchAndVerify({
-          query,
-          settings: actSettings,
-          run,
-          momai,
-          priorApp,
-          allowForeground: actAllowForeground,
-          allowWinsearch: true,
-          initialDelayMs: 2000,
-          verifyRounds: 5,
-          verifyDelayMs: 1500,
-          probe: async () => {
-            const taken = await actSnapshot('active', actSettings)
-            if (!taken) return { appName: '', windowTitle: '', hwnd: 0 }
-            if (taken.blocked) {
-              return { appName: taken.appName, windowTitle: taken.windowTitle, hwnd: taken.hwnd, blocked: true }
-            }
-            return {
-              appName: taken.snapshot.appName,
-              windowTitle: taken.snapshot.windowTitle,
-              hwnd: taken.snapshot.hwnd,
-              snapshot: taken.snapshot,
-            }
-          },
-        })
-        if (launchResult.status === 'refused') {
-          const detail = String(launchResult.detail || 'Launch refused')
-          desktopRuns.appendStep(run.id, { kind: 'error', label: `Launch "${safeQuery}" refused: ${sanitizeInlineText(detail, 200)}` })
-          outcomes.push(`launch "${safeQuery}": REFUSED (${sanitizeInlineText(detail, 200)})`)
+        return { ok: false, error: formatActMissError(name, role, lastError), stale: true }
+      }
+    }
+    const wentStale = dropStaleBinding()
+    if (wentStale) return { ok: false, error: formatActMissError(name, role, lastError), stale: true }
+    return { ok: false, error: formatActMissError(name, role, lastError) }
+  }
+
+  /* Call-level foreground consent (params.allowForeground): inherently-
+     foreground steps (press/goto/keystroke launch) are refused BEFORE
+     touching input; pattern-first steps run in background-only mode and
+     are judged by the delivery they report. If the provider still reports
+     a foreground delivery, the action already happened: report that
+     honestly instead of claiming it was refused. A run that never
+     attempted anything records no loop-guard history, so retrying it with
+     consent is never blocked. */
+  const foregroundBlocked = (): boolean => shouldBlockForeground(actSettings, actAllowForeground)
+  const refuseForegroundStep = (opName: string, targetName: unknown) => {
+    desktopRuns.appendStep(run.id, { kind: 'error', label: `${opName} "${targetName}" refused: foreground not allowed` })
+    outcomes.push(`${opName} "${targetName}": REFUSED (${buildForegroundRefusal(opName, targetName)})`)
+    aborted = true
+  }
+  const refuseIfEscalated = (opName: string, targetName: unknown, res: any) => {
+    if (requiresForegroundEscalation(res) && shouldBlockForeground(actSettings, actAllowForeground)) {
+      refuseForegroundStep(opName, targetName)
+      return true
+    }
+    return false
+  }
+  /* Allowlist pre-check for every action branch: when the run is bound
+     to a known app, a policy change (or a stale binding) stops the run
+     BEFORE any input instead of after it. Unknown app means pre-launch:
+     the launch verification decides there, so launch skips this. */
+  const refuseIfAppNotAllowed = (): boolean => {
+    const app = String(run.snapshotApp || '')
+    if (!app) return false
+    const refusal = checkActAppAllowed(actSettings, app)
+    if (!refusal) return false
+    desktopRuns.appendStep(run.id, { kind: 'error', label: `Step refused: "${app}" not allowed` })
+    outcomes.push(`REFUSED (${refusal})`)
+    aborted = true
+    return true
+  }
+  /* Page-configured limits: cap action steps and total run time so a
+     runaway task stops itself instead of burning rounds forever. The
+     counters are declared with the abort machinery above. */
+  const checkLimits = (): boolean => {
+    if (actionCount >= maxActions) {
+      outcomes.push(`limite de passos atingido (${maxActions}) — pare aqui`)
+      desktopRuns.appendStep(run.id, { kind: 'error', label: `Limite de passos (${maxActions})` })
+      aborted = true
+      return false
+    }
+    if (maxRunMs > 0 && Date.now() - runStartedAt > maxRunMs) {
+      desktopRuns.finishRun(run.id, 'stopped')
+      desktopRuns.appendStep(run.id, { kind: 'error', label: `Limite de tempo (${actSettings.maxRunMinutes} min)` })
+      outcomes.push(`limite de tempo atingido (${actSettings.maxRunMinutes} min) — run encerrada`)
+      aborted = true
+      return false
+    }
+    return true
+  }
+  /* If the provider still reports a foreground delivery, the action already
+     happened: report that honestly instead of claiming it was refused. */
+  const reportExecutedForegroundViolation = (opName: string, targetName: unknown) => {
+    desktopRuns.appendStep(run.id, { kind: 'error', label: `${opName} "${targetName}" executed via foreground; aborting after (foreground not allowed)` })
+    outcomes.push(`${opName} "${targetName}": executed via foreground — guardrail violation (foreground not allowed); aborting after`)
+    aborted = true
+  }
+  const reportIfEscalated = (opName: string, targetName: unknown, res: any) => {
+    if (requiresForegroundEscalation(res) && shouldBlockForeground(actSettings, actAllowForeground)) {
+      reportExecutedForegroundViolation(opName, targetName)
+      return true
+    }
+    return false
+  }
+  const reportPostActionAppNotAllowed = (opName: string, targetName: unknown, appName: unknown) => {
+    const app = String(appName || 'unknown')
+    desktopRuns.appendStep(run.id, { kind: 'error', label: `${opName} "${targetName}" executed; bound app "${app}" not in allowed list — aborting after` })
+    outcomes.push(`${opName} "${targetName}": executed, then aborted (App "${app}" is not in the allowed list)`)
+    aborted = true
+  }
+  /* The loop's own limit checker (HEAD name); the shared checkLimits above
+     owns the step/time verdicts and checkRunAbort owns one-time recording. */
+  const checkActionLimit = (): boolean => checkLimits()
+  for (let i = 0; i < steps.length && !aborted; i++) {
+    if (checkRunAbort()) break
+    if (isActStopped()) break
+    const step = steps[i] && typeof steps[i] === 'object' ? steps[i] : {}
+    const op = String(step.op || '')
+    if (isDesktopActActionOp(op)) {
+      if (!checkActionLimit()) break
+      actionCount++
+    }
+    if (op === 'launch') {
+      const query = String(step.query || '').trim()
+      if (!query) {
+        markSkipped('launch: skipped (empty query)')
+        continue
+      }
+      attempted = true
+      const safeQuery = sanitizeInlineText(query, 120)
+      const priorApp = String(run.snapshotApp || '')
+      /* A launch starts a new window identity: drop any previous
+         binding so the follow-up snapshot binds fresh. */
+      run.targetHwnd = 0
+      /* Background-first: resolve through the Start index and launch
+         directly (no keystrokes, no cursor) so user clicks mid-launch
+         can't hijack it. The pre-launch identity gate runs before any
+         launch side effect; simulated Start menu stays as fallback for
+         names outside every index. */
+      let launched = false
+      try {
+        const startApps = await fetchStartApps()
+        const best = findBestStartApp(startApps, query)
+        const identityRefusal = checkLaunchIdentityAllowed(actSettings, { query, appName: best ? best.name : '' })
+        if (identityRefusal) {
+          desktopRuns.appendStep(run.id, { kind: 'error', label: `Launch "${safeQuery}" refused: ${sanitizeInlineText(identityRefusal, 200)}` })
+          outcomes.push(`launch "${safeQuery}": REFUSED (${sanitizeInlineText(identityRefusal, 200)})`)
           aborted = true
           continue
         }
-        if (launchResult.status === 'consent') {
+        if (best) {
+          const opened = await openShellAppsFolderPath(`shell:AppsFolder\\${best.appId}`)
+          const openedUncertain = !!(opened && (opened as { uncertain?: boolean }).uncertain === true)
+          launched = !!(opened && (opened.ok === true || openedUncertain))
+          if (openedUncertain) {
+            void debugLog(`launch "${safeQuery}": background launch outcome uncertain for "${sanitizeInlineText(String(best.name || query), 120)}"`, momai)
+          }
+        }
+      } catch {
+        const identityRefusal = checkLaunchIdentityAllowed(actSettings, { query, appName: '' })
+        if (identityRefusal) {
+          desktopRuns.appendStep(run.id, { kind: 'error', label: `Launch "${safeQuery}" refused: ${sanitizeInlineText(identityRefusal, 200)}` })
+          outcomes.push(`launch "${safeQuery}": REFUSED (${sanitizeInlineText(identityRefusal, 200)})`)
+          aborted = true
+          continue
+        }
+        /* fall through to the keystroke path below */
+      }
+      if (!launched) {
+        if (shouldBlockForeground(actSettings, actAllowForeground)) {
           refuseForegroundStep('launch', query)
           continue
         }
-        if (launchResult.status === 'blocked') {
-          const appLabel = sanitizeInlineText(launchResult.app || 'unknown', 120)
-          desktopRuns.appendStep(run.id, { kind: 'error', label: `Launch "${safeQuery}" blocked: app "${appLabel}" not in allowed list` })
-          outcomes.push(`launch "${safeQuery}": FAILED (App "${appLabel}" is not in the allowed list. Ask the user to allow it)`)
-          aborted = true
-          continue
-        }
-        if (launchResult.status === 'failed' || launchResult.status === 'unavailable') {
-          const detail = sanitizeInlineText(launchResult.detail || 'unknown error', 200)
+        const res = await actInvoke({ action: 'winsearch', text: query })
+        if (checkRunAbort()) { aborted = true; continue }
+        if (!res || res.ok !== true) {
+          const detail = sanitizeInlineText(res && res.error ? String(res.error) : 'unknown error', 200)
           desktopRuns.appendStep(run.id, { kind: 'error', label: `Launch "${safeQuery}" failed: ${detail}` })
           outcomes.push(`launch "${safeQuery}": FAILED (${detail})`)
           aborted = true
           continue
         }
-        if (launchResult.status === 'miss') {
-          const where = sanitizeInlineText(launchResult.where || 'unknown window', 140)
-          desktopRuns.appendStep(run.id, { kind: 'error', label: `Launch "${safeQuery}" missed: foreground is ${where}` })
-          outcomes.push(launchResult.outcome || `launch "${safeQuery}": FAILED (foreground is ${where})`)
+      }
+      {
+        const launchDeadline = Date.now() + ACT_LAUNCH_DEADLINE_MS
+        const launchStartedAt = Date.now()
+        /* Cold starts leave a nameless transition window behind: poll
+           until the launched app owns the foreground (or attempts/deadline
+           run out), so fast launches need no fixed sleep and slow ones stay
+           bounded. */
+        let taken: any = null
+        let lastPollDelay = ACT_LAUNCH_POLL_INTERVAL_MS
+        for (let waitRound = 0; waitRound < ACT_LAUNCH_POLL_ATTEMPTS && !aborted && !isActStopped(); waitRound++) {
+          if (waitRound > 0) {
+            if (isPastDeadline(launchDeadline) || isActStopped()) break
+            await sleepMs(lastPollDelay, { deadline: launchDeadline, shouldAbort: isActStopped })
+          }
+          if (checkRunAbort()) break
+          if (isPastDeadline(launchDeadline) || isActStopped()) break
+          taken = await actSnapshot('active', actSettings, launchDeadline)
+          if (taken && taken.blocked) break
+          const snap = taken ? taken.snapshot : null
+          if (snap && snap.appName) {
+            if (doesLaunchMatchApp(query, snap.appName, snap.windowTitle)) break
+            const elapsed = Date.now() - launchStartedAt
+            if (elapsed >= ACT_LAUNCH_SETTLE_MS) break
+            lastPollDelay = Math.max(1, Math.min(ACT_LAUNCH_POLL_INTERVAL_MS, ACT_LAUNCH_SETTLE_MS - elapsed))
+          }
+        }
+        if (checkRunAbort()) { aborted = true; continue }
+        if (isActStopped()) { aborted = true; continue }
+        if (taken && taken.blocked) {
+          const appLabel = sanitizeInlineText(taken.appName || 'unknown', 120)
+          desktopRuns.appendStep(run.id, { kind: 'error', label: `Launch "${safeQuery}" blocked: app "${appLabel}" not in allowed list` })
+          outcomes.push(`launch "${safeQuery}": FAILED (App "${appLabel}" is not in the allowed list. Ask the user to allow it)`)
           aborted = true
           continue
         }
-        if (launchResult.rebound) {
-          const reboundName = sanitizeInlineText(launchResult.title || launchResult.app || '', 120)
-          const bgLabel = `${t('launched', safeQuery)} → "${reboundName}"`
-          desktopRuns.appendStep(run.id, { kind: 'action', label: bgLabel })
-          outcomes.push(`launch "${safeQuery}": ok ("${reboundName}" was already open behind ${sanitizeInlineText(launchResult.where || 'unknown window', 140)} — bound, continuing without reopening or stealing focus)`)
+        const where = taken ? `"${sanitizeInlineText(taken.snapshot.windowTitle || taken.snapshot.appName || 'unknown window', 140)}"` : 'unknown window'
+        const postApp = taken ? String(taken.snapshot.appName || '') : ''
+        const postTitle = taken ? String(taken.snapshot.windowTitle || '') : ''
+        if (postApp && !desktopRuns.isAppAllowed(actSettings, postApp)) {
+          const appLabel = sanitizeInlineText(postApp, 120)
+          desktopRuns.appendStep(run.id, { kind: 'error', label: `Launch "${safeQuery}" blocked: app "${appLabel}" not in allowed list` })
+          outcomes.push(`launch "${safeQuery}": FAILED (App "${appLabel}" is not in the allowed list. Ask the user to allow it)`)
+          aborted = true
+          continue
+        }
+        const unchanged = priorApp && postApp
+          && priorApp.toLowerCase() === postApp.toLowerCase()
+        /* Launch verification: a sent launch is not proof. Bind and
+           report ok ONLY when the requested program owns the foreground;
+           otherwise fail loudly (a click elsewhere during launch, a slow
+           start, or a missed query) so later steps never automate the
+           wrong window — and never bind to it. */
+        const launchLabel = `${t('launched', safeQuery)} → ${where}`
+        const decided = buildLaunchOutcome({ query, where, postApp, postTitle, unchanged })
+        if (!decided.ok) {
+          /* The program may be open behind the user's foreground window
+             (a click mid-launch keeps focus elsewhere): bind to the
+             existing window instead of failing and reopening it. */
+          let reboundWindow: any = null
+          try {
+            const listed = await uiaProvider.listWindows()
+            const wins = listed && listed.ok === true && Array.isArray(listed.windows) ? listed.windows : []
+            reboundWindow = findLaunchWindow(wins, query)
+          } catch {
+            reboundWindow = null
+          }
+          if (reboundWindow) {
+            const reboundRefusal = checkActAppAllowed(actSettings, reboundWindow.app)
+            if (reboundRefusal) {
+              desktopRuns.appendStep(run.id, { kind: 'error', label: `Launch "${safeQuery}" refused: ${sanitizeInlineText(reboundWindow.app || 'unknown', 120)} not allowed` })
+              outcomes.push(`launch "${safeQuery}": REFUSED (${reboundRefusal})`)
+              aborted = true
+              continue
+            }
+            run.targetHwnd = normalizeHwnd(reboundWindow.hwnd)
+            if (reboundWindow.app) run.snapshotApp = reboundWindow.app
+            if (reboundWindow.title) run.snapshotTitle = reboundWindow.title
+            const reboundName = sanitizeInlineText(reboundWindow.title || reboundWindow.app || '', 120)
+            const bgLabel = `${t('launched', safeQuery)} → "${reboundName}"`
+            desktopRuns.appendStep(run.id, { kind: 'action', label: bgLabel })
+            outcomes.push(`launch "${safeQuery}": ok ("${reboundName}" was already open behind ${where} — bound, continuing without reopening or stealing focus)`)
+            continue
+          }
+          desktopRuns.appendStep(run.id, { kind: 'error', label: `Launch "${safeQuery}" missed: foreground is ${where}` })
+          outcomes.push(decided.outcome)
+          aborted = true
           continue
         }
         /* Bind the run to the launched window: later steps read and act
            on this window even if the user clicks elsewhere. The allowlist
            gates the preferred batched path exactly like snapshots do. */
-        const launchLabel = `${t('launched', safeQuery)} → ${sanitizeInlineText(launchResult.where || 'unknown window', 140)}`
+        const launchRefusal = checkActAppAllowed(actSettings, postApp)
+        if (launchRefusal) {
+          desktopRuns.appendStep(run.id, { kind: 'error', label: `Launch "${safeQuery}" refused: ${sanitizeInlineText(postApp || 'unknown app', 120)} not allowed` })
+          outcomes.push(`launch "${safeQuery}": REFUSED (${launchRefusal})`)
+          aborted = true
+          continue
+        }
+        if (taken) run.targetHwnd = normalizeHwnd(taken.snapshot.hwnd)
         desktopRuns.appendStep(run.id, { kind: 'action', label: launchLabel })
-        if (recordFrames) await captureRunFrame(run, launchLabel, stepContext(launchResult.app, launchResult.title))
-        outcomes.push(launchResult.outcome || `launch "${safeQuery}": ok`)
-      } else if (op === 'click' || op === 'type' || op === 'press') {
-        if (op === 'type' && !String(step.text || '')) {
-          markSkipped('type: skipped (empty text)')
+        if (recordFrames) await captureRunFrame(run, launchLabel, stepContext(taken ? taken.snapshot.appName : '', taken ? taken.snapshot.windowTitle : ''))
+        outcomes.push(decided.outcome)
+      }
+    } else if (op === 'click' || op === 'type' || op === 'press') {
+      if (op === 'type' && !String(step.text || '')) {
+        markSkipped('type: skipped (empty text)')
+        continue
+      }
+      if (op === 'press' && !String(step.key || '')) {
+        markSkipped('press: skipped (empty key)')
+        continue
+      }
+      const name = String(step.name || '').trim()
+      /* No-name targeting: typing obviously goes to the first editable
+         area (field, else document body); pressing a key anchors focus
+         on the first element. Clicking stays strict — a blind click can
+         hit anything, so a nameless click fails loudly instead. */
+      let effName = name
+      let effRole = step.role
+      let autoTarget = ''
+      if (!effName && !effRole) {
+        if (op === 'click') {
+          outcomes.push('click: FAILED (needs "name" — blind clicks are refused)')
+          desktopRuns.appendStep(run.id, { kind: 'error', label: 'click failed: no "name" given' })
+          aborted = true
           continue
         }
-        if (op === 'press' && !String(step.key || '')) {
-          markSkipped('press: skipped (empty key)')
+        const taken = await actSnapshot('active', actSettings)
+        if (taken && taken.blocked) {
+          const appLabel = sanitizeInlineText(taken.appName || 'unknown', 120)
+          const refusal = checkActAppAllowed(actSettings, taken.appName)
+          desktopRuns.appendStep(run.id, { kind: 'error', label: `Step refused: "${appLabel}" not allowed` })
+          outcomes.push(`REFUSED (${sanitizeInlineText(refusal, 200)})`)
+          aborted = true
           continue
         }
-        const name = String(step.name || '').trim()
-        /* No-name targeting: typing obviously goes to the first editable
-           area (field, else document body); pressing a key anchors focus
-           on the first element. Clicking stays strict — a blind click can
-           hit anything, so a nameless click fails loudly instead. */
-        let effName = name
-        let effRole = step.role
-        let autoTarget = ''
-        if (!effName && !effRole) {
-          if (op === 'click') {
-            outcomes.push('click: FAILED (needs "name" — blind clicks are refused)')
-            desktopRuns.appendStep(run.id, { kind: 'error', label: 'click failed: no "name" given' })
-            aborted = true
-            continue
-          }
-          const taken = await actSnapshot('active', actSettings)
-          if (taken && taken.blocked) {
-            const appLabel = sanitizeInlineText(taken.appName || 'unknown', 120)
-            const refusal = checkActAppAllowed(actSettings, taken.appName)
-            desktopRuns.appendStep(run.id, { kind: 'error', label: `Step refused: "${appLabel}" not allowed` })
-            outcomes.push(`REFUSED (${sanitizeInlineText(refusal, 200)})`)
-            aborted = true
-            continue
-          }
-          const nodes = taken && taken.snapshot ? taken.snapshot.nodes : []
-          const norm = (s) => uiaNodes.normalizeText(s).replace(/\s+/g, '')
-          const picked = nodes.find((n) => norm(n.control) === 'edit')
-            || nodes.find((n) => norm(n.control) === 'document')
-            || nodes.find((n) => String(n.name || '').trim() !== '')
-          if (!picked) {
-            outcomes.push(`${op}: FAILED (no target on screen)`)
-            desktopRuns.appendStep(run.id, { kind: 'error', label: `${op} failed: empty screen` })
-            aborted = true
-            continue
-          }
-          effName = String(picked.name || '')
-          effRole = String(picked.control || '')
-          autoTarget = ` (auto-target "${sanitizeInlineText(effName || effRole, 120)}")`
+        const nodes = taken && taken.snapshot ? taken.snapshot.nodes : []
+        const norm = (s: unknown) => uiaNodes.normalizeText(s).replace(/\s+/g, '')
+        const picked = nodes.find((n: any) => norm(n.control) === 'edit')
+          || nodes.find((n: any) => norm(n.control) === 'document')
+          || nodes.find((n: any) => String(n.name || '').trim() !== '')
+        if (!picked) {
+          outcomes.push(`${op}: FAILED (no target on screen)`)
+          desktopRuns.appendStep(run.id, { kind: 'error', label: `${op} failed: empty screen` })
+          aborted = true
+          continue
         }
-        if (refuseIfAppNotAllowed()) continue
-        /* press is SendKeys by definition (no background pattern exists),
-           so it is refused before touching input when consent is missing. */
-        if (isInherentlyForegroundOp(op) && op === 'press' && foregroundBlocked()) {
+        effName = String(picked.name || '')
+        effRole = String(picked.control || '')
+        autoTarget = ` (auto-target "${sanitizeInlineText(effName || effRole, 120)}")`
+        }
+      if (refuseIfAppNotAllowed()) continue
+      /* press is SendKeys by definition (no background pattern exists),
+         so it is refused before touching input when consent is missing. */
+      if (isInherentlyForegroundOp(op) && op === 'press' && shouldBlockForeground(actSettings, actAllowForeground)) {
           refuseForegroundStep(op, effName || effRole)
           continue
         }
-        const action = op === 'click' ? 'click' : op === 'type' ? 'setvalue' : 'press'
-        const extra: Record<string, unknown> = op === 'click'
-          ? {}
-          : op === 'type'
-            ? { text: String(step.text || ''), submit: isTrueFlag(step.submit) }
-            : { key: escapeCalculatorPressKey(normalizePressKey(String(step.key || '')), run.snapshotApp) }
-        attempted = true
-        const res = await actOnName(action, effName, effRole, extra, actAllowForeground)
-        if (checkRunAbort()) break
-        if (res.ok === true) {
-          if (res.blockedApp) {
-            const appLabel = sanitizeInlineText(res.blockedApp, 120)
-            const targetLabel = sanitizeInlineText(effName || effRole, 120)
-            desktopRuns.appendStep(run.id, { kind: 'error', label: `${op} "${targetLabel}" executed but follow-up blocked: app "${appLabel}" not in allowed list` })
-            outcomes.push(`${op} "${targetLabel}": FAILED (executed, but follow-up app "${appLabel}" is not in the allowed list)`)
-            aborted = true
-            continue
-          }
-          if (reportIfEscalated(op, sanitizeInlineText(effName || effRole, 120), res)) continue
-          if (!desktopRuns.isAppAllowed(actSettings, String(run.snapshotApp || ''))) {
-            reportPostActionAppNotAllowed(op, effName, run.snapshotApp)
-            continue
-          }
-          if (!(await actSleep(600))) break
-          const stepLabel = op === 'click' ? t('clicked', res.label) : op === 'type' ? t('typed', res.label) : t('pressed', res.label)
-          desktopRuns.appendStep(run.id, { kind: 'action', label: stepLabel })
-          if (recordFrames) await captureRunFrame(run, stepLabel, stepContext(run.snapshotApp, run.snapshotTitle))
-          const reboundNote = res.rebound ? ` — window changed within "${sanitizeInlineText(run.snapshotApp, 120)}", rebound and continuing` : ''
-          const staleNote = res.stale ? ' — note: the previously bound window is gone; relaunch is appropriate if more steps need it' : ''
-          const refocusNote = res.refocused ? ' (brought the window back and retried)' : ''
-          outcomes.push(`${op} "${sanitizeInlineText(effName || effRole, 120)}"${autoTarget}: ok ("${sanitizeInlineText(res.label, 120)}")${reboundNote}${staleNote}${refocusNote}`)
-        } else {
-          /* The script stayed background-only per the guardrails: surface
-             the consent request instead of a plain failure. */
-          if (/background_unavailable/i.test(String((res && res.error) || ''))
-            && foregroundBlocked()) {
-            refuseForegroundStep(op, effName || effRole)
-            continue
-          }
-          const fallbackKey = autoPressFallbackKey(op, effName)
-          if (op === 'click' && fallbackKey) {
-            if (isInherentlyForegroundOp('press') && foregroundBlocked()) {
-              refuseForegroundStep('press', effName)
-              continue
-            }
-            let pressTarget = null
-            try {
-              const cached = run.snapshotId ? desktopRuns.getSnapshot(run.snapshotId) : null
-              const cachedNodes = cached && Array.isArray(cached.nodes) ? cached.nodes : []
-              const normTarget = (s) => uiaNodes.normalizeText(s).replace(/\s+/g, '')
-              pressTarget = cachedNodes.find((n) => normTarget(n.control) === 'edit')
-                || cachedNodes.find((n) => normTarget(n.control) === 'document')
-                || cachedNodes.find((n) => String(n.name || '').trim() !== '')
-                || null
-              if (!pressTarget) {
-                const taken = await actSnapshot('active', actSettings)
-                if (taken && taken.blocked) {
-                  const appLabel = sanitizeInlineText(taken.appName || 'unknown', 120)
-                  const refusal = checkActAppAllowed(actSettings, taken.appName)
-                  desktopRuns.appendStep(run.id, { kind: 'error', label: `Step refused: "${appLabel}" not allowed` })
-                  outcomes.push(`REFUSED (${sanitizeInlineText(refusal, 200)})`)
-                  aborted = true
-                  continue
-                }
-                const targetNodes = taken && taken.snapshot ? taken.snapshot.nodes : []
-                pressTarget = targetNodes.find((n) => normTarget(n.control) === 'edit')
-                  || targetNodes.find((n) => normTarget(n.control) === 'document')
-                  || targetNodes.find((n) => String(n.name || '').trim() !== '')
-                  || null
-              }
-            } catch (err) {
-              void debugLog(`press fallback target lookup failed: ${errorText(err)}`, momai)
-              pressTarget = null
-            }
-            if (pressTarget) {
-              const pressRes = await actOnName('press', String(pressTarget.name || ''), String(pressTarget.control || ''), { key: fallbackKey }, actAllowForeground)
-              if (checkRunAbort()) break
-              if (pressRes && pressRes.ok === true) {
-                if (pressRes.blockedApp) {
-                  const appLabel = sanitizeInlineText(pressRes.blockedApp, 120)
-                  desktopRuns.appendStep(run.id, { kind: 'error', label: `press "${sanitizeInlineText(effName, 120)}" executed but follow-up blocked: app "${appLabel}" not in allowed list` })
-                  outcomes.push(`click "${sanitizeInlineText(effName, 120)}": FAILED (keyboard fallback executed, but follow-up app "${appLabel}" is not in the allowed list)`)
-                  aborted = true
-                  continue
-                }
-                if (reportIfEscalated('press', sanitizeInlineText(pressRes.label, 120), pressRes)) continue
-                if (!desktopRuns.isAppAllowed(actSettings, String(run.snapshotApp || ''))) {
-                  reportPostActionAppNotAllowed('press', pressRes.label, run.snapshotApp)
-                  continue
-                }
-                if (!(await actSleep(600))) break
-                const stepLabel = t('pressed', pressRes.label)
-                desktopRuns.appendStep(run.id, { kind: 'action', label: stepLabel })
-                if (recordFrames) await captureRunFrame(run, stepLabel, stepContext(run.snapshotApp, run.snapshotTitle))
-                outcomes.push(`click "${sanitizeInlineText(effName, 120)}": ok (keyboard fallback "${fallbackKey}" via "${sanitizeInlineText(pressRes.label, 120)}")`)
-                continue
-              }
-            }
-          }
-          const errorLabel = sanitizeInlineText(res.error, 200)
-          desktopRuns.appendStep(run.id, { kind: 'error', label: `${op} "${sanitizeInlineText(effName, 120)}" failed: ${errorLabel}` })
-          const hint = buildActFailHint({ op, effName, stale: res.stale === true, bound: normalizeHwnd(run.targetHwnd) })
-          outcomes.push(`${op} "${sanitizeInlineText(effName, 120)}": FAILED (${errorLabel})${hint}`)
+      const action = op === 'click' ? 'click' : op === 'type' ? 'setvalue' : 'press'
+      const extra: Record<string, unknown> = op === 'click'
+        ? {}
+        : op === 'type'
+          ? { text: String(step.text || ''), submit: isTrueFlag(step.submit) }
+          : { key: escapeCalculatorPressKey(normalizePressKey(String(step.key || '')), run.snapshotApp) }
+      attempted = true
+      const res = await actOnName(action, effName, effRole, extra, actAllowForeground)
+      if (checkRunAbort()) break
+      if (res.ok === true) {
+        if (res.blockedApp) {
+          const appLabel = sanitizeInlineText(res.blockedApp, 120)
+          const targetLabel = sanitizeInlineText(effName || effRole, 120)
+          desktopRuns.appendStep(run.id, { kind: 'error', label: `${op} "${targetLabel}" executed but follow-up blocked: app "${appLabel}" not in allowed list` })
+          outcomes.push(`${op} "${targetLabel}": FAILED (executed, but follow-up app "${appLabel}" is not in the allowed list)`)
           aborted = true
+          continue
         }
-      } else if (op === 'close') {
-        if (refuseIfAppNotAllowed()) continue
-        let closed = false
-        let refused = false
-        for (const candidate of closeButtonCandidates()) {
-          if (checkRunAbort()) { refused = true; break }
-          attempted = true
-          const res = await actOnName('click', candidate.name, candidate.role, {}, actAllowForeground)
-          if (checkRunAbort()) { refused = true; break }
-          if (res && res.ok === true) {
-            if (res.blockedApp) {
-              const appLabel = sanitizeInlineText(res.blockedApp, 120)
-              desktopRuns.appendStep(run.id, { kind: 'error', label: `close executed but follow-up blocked: app "${appLabel}" not in allowed list` })
-              outcomes.push(`close: FAILED (executed, but follow-up app "${appLabel}" is not in the allowed list)`)
-              aborted = true
-              refused = true
-              break
-            }
-            if (reportIfEscalated(op, sanitizeInlineText(res.label, 120), res)) { refused = true; break }
-            if (!desktopRuns.isAppAllowed(actSettings, String(run.snapshotApp || ''))) {
-              reportPostActionAppNotAllowed(op, res.label, run.snapshotApp)
-              refused = true
-              break
-            }
-            if (!(await actSleep(600))) { refused = true; break }
-            const stepLabel = t('closed', res.label)
-            desktopRuns.appendStep(run.id, { kind: 'action', label: stepLabel })
-            if (recordFrames) await captureRunFrame(run, stepLabel, stepContext(run.snapshotApp, run.snapshotTitle))
-            outcomes.push(`close: ok ("${sanitizeInlineText(res.label, 120)}")${res.refocused ? ' (brought the window back and retried)' : ''}`)
-            closed = true
-            break
-          }
+        if (reportIfEscalated(op, sanitizeInlineText(effName || effRole, 120), res)) continue
+        if (!desktopRuns.isAppAllowed(actSettings, String(run.snapshotApp || ''))) {
+          reportPostActionAppNotAllowed(op, effName, run.snapshotApp)
+          continue
         }
-        if (refused) continue
-        if (checkRunAbort()) continue
-        if (!closed) {
-          const taken = await actSnapshot('active', actSettings)
-          if (taken && taken.blocked) {
-            const appLabel = sanitizeInlineText(taken.appName || 'unknown', 120)
-            const refusal = checkActAppAllowed(actSettings, taken.appName)
-            desktopRuns.appendStep(run.id, { kind: 'error', label: `Step refused: "${appLabel}" not allowed` })
-            outcomes.push(`REFUSED (${sanitizeInlineText(refusal, 200)})`)
-            aborted = true
+        await sleepMs(ACT_ACTION_SETTLE_MS, { shouldAbort: isActStopped })
+        if (checkRunAbort()) break
+        const stepLabel = op === 'click' ? t('clicked', res.label) : op === 'type' ? t('typed', res.label) : t('pressed', res.label)
+        desktopRuns.appendStep(run.id, { kind: 'action', label: stepLabel })
+        if (recordFrames) await captureRunFrame(run, stepLabel, stepContext(run.snapshotApp, run.snapshotTitle))
+        const reboundNote = res.rebound ? ` — window changed within "${sanitizeInlineText(run.snapshotApp, 120)}", rebound and continuing` : ''
+        const staleNote = res.stale ? ' — note: the previously bound window is gone; relaunch is appropriate if more steps need it' : ''
+        const refocusNote = res.refocused ? ' (brought the window back and retried)' : ''
+        outcomes.push(`${op} "${sanitizeInlineText(effName || effRole, 120)}"${autoTarget}: ok ("${sanitizeInlineText(res.label, 120)}")${reboundNote}${staleNote}${refocusNote}`)
+      } else {
+        /* The script stayed background-only per the guardrails: surface
+           the consent request instead of a plain failure. */
+        if (/background_unavailable/i.test(String((res && res.error) || ''))
+          && shouldBlockForeground(actSettings, actAllowForeground)) {
+          refuseForegroundStep(op, effName || effRole)
             continue
           }
-          const nodes = taken && taken.snapshot ? taken.snapshot.nodes : []
-          const picked = nodes.find((n) => String(n.name || '').trim() !== '') || null
-          if (!picked) {
-            desktopRuns.appendStep(run.id, { kind: 'error', label: 'close failed: empty screen' })
-            outcomes.push('close: FAILED (no target on screen)')
-            aborted = true
-          } else {
-            if (isInherentlyForegroundOp('press') && foregroundBlocked()) {
-              refuseForegroundStep(op, run.snapshotApp || run.snapshotTitle || picked.name || '')
-              continue
-            }
-            attempted = true
-            const res = await actOnName('press', String(picked.name || ''), String(picked.control || ''), { key: '%{F4}' }, actAllowForeground)
-            if (checkRunAbort()) continue
-            if (res.ok === true) {
-              if (res.blockedApp) {
-                const appLabel = sanitizeInlineText(res.blockedApp, 120)
-                desktopRuns.appendStep(run.id, { kind: 'error', label: `close executed but follow-up blocked: app "${appLabel}" not in allowed list` })
-                outcomes.push(`close: FAILED (executed, but follow-up app "${appLabel}" is not in the allowed list)`)
+        const fallbackKey = autoPressFallbackKey(op, effName)
+        if (op === 'click' && fallbackKey) {
+          if (isInherentlyForegroundOp('press') && shouldBlockForeground(actSettings, actAllowForeground)) {
+            refuseForegroundStep('press', effName)
+            continue
+          }
+          let pressTarget = null
+          try {
+            const cached = run.snapshotId ? desktopRuns.getSnapshot(run.snapshotId) : null
+            const cachedNodes = cached && Array.isArray(cached.nodes) ? cached.nodes : []
+            const normTarget = (s: unknown) => uiaNodes.normalizeText(s).replace(/\s+/g, '')
+            pressTarget = cachedNodes.find((n: any) => normTarget(n.control) === 'edit')
+              || cachedNodes.find((n: any) => normTarget(n.control) === 'document')
+              || cachedNodes.find((n: any) => String(n.name || '').trim() !== '')
+              || null
+            if (!pressTarget) {
+              const taken = await actSnapshot('active', actSettings)
+              if (taken && taken.blocked) {
+                const appLabel = sanitizeInlineText(taken.appName || 'unknown', 120)
+                const refusal = checkActAppAllowed(actSettings, taken.appName)
+                desktopRuns.appendStep(run.id, { kind: 'error', label: `Step refused: "${appLabel}" not allowed` })
+                outcomes.push(`REFUSED (${sanitizeInlineText(refusal, 200)})`)
                 aborted = true
                 continue
               }
-              if (reportIfEscalated('close', sanitizeInlineText(res.label, 120), res)) continue
-              if (!desktopRuns.isAppAllowed(actSettings, String(run.snapshotApp || ''))) {
-                reportPostActionAppNotAllowed('close', res.label, run.snapshotApp)
+              const targetNodes = taken && taken.snapshot ? taken.snapshot.nodes : []
+              pressTarget = targetNodes.find((n: any) => normTarget(n.control) === 'edit')
+                || targetNodes.find((n: any) => normTarget(n.control) === 'document')
+                || targetNodes.find((n: any) => String(n.name || '').trim() !== '')
+                || null
+            }
+          } catch (err) {
+            void debugLog(`press fallback target lookup failed: ${errorText(err)}`, momai)
+            pressTarget = null
+          }
+          if (pressTarget) {
+            const pressRes = await actOnName('press', String(pressTarget.name || ''), String(pressTarget.control || ''), { key: fallbackKey }, actAllowForeground)
+            if (checkRunAbort()) break
+            if (pressRes && pressRes.ok === true) {
+              if (pressRes.blockedApp) {
+                const appLabel = sanitizeInlineText(pressRes.blockedApp, 120)
+                desktopRuns.appendStep(run.id, { kind: 'error', label: `press "${sanitizeInlineText(effName, 120)}" executed but follow-up blocked: app "${appLabel}" not in allowed list` })
+                outcomes.push(`click "${sanitizeInlineText(effName, 120)}": FAILED (keyboard fallback executed, but follow-up app "${appLabel}" is not in the allowed list)`)
+                aborted = true
                 continue
               }
-              if (!(await actSleep(600))) break
-              const stepLabel = t('closed', run.snapshotApp || run.snapshotTitle || res.label)
+              if (reportIfEscalated('press', sanitizeInlineText(pressRes.label, 120), pressRes)) continue
+              if (!desktopRuns.isAppAllowed(actSettings, String(run.snapshotApp || ''))) {
+                reportPostActionAppNotAllowed('press', pressRes.label, run.snapshotApp)
+                continue
+              }
+              await sleepMs(ACT_ACTION_SETTLE_MS, { shouldAbort: isActStopped })
+              if (checkRunAbort()) break
+              const stepLabel = t('pressed', pressRes.label)
               desktopRuns.appendStep(run.id, { kind: 'action', label: stepLabel })
               if (recordFrames) await captureRunFrame(run, stepLabel, stepContext(run.snapshotApp, run.snapshotTitle))
-              outcomes.push(`close: ok (Alt+F4 via "${sanitizeInlineText(res.label, 120)}")${res.refocused ? ' (brought the window back and retried)' : ''}`)
-            } else {
-              const errorLabel = sanitizeInlineText(res.error, 200)
-              desktopRuns.appendStep(run.id, { kind: 'error', label: `close failed: ${errorLabel}` })
-              outcomes.push(`close: FAILED (${errorLabel})`)
-              aborted = true
+              outcomes.push(`click "${sanitizeInlineText(effName, 120)}": ok (keyboard fallback "${fallbackKey}" via "${sanitizeInlineText(pressRes.label, 120)}")`)
+              continue
             }
           }
         }
-      } else if (op === 'goto') {
-        const rawUrl = String(step.url || '').trim()
-        if (!rawUrl) {
-          markSkipped('goto: skipped (empty url)')
-          continue
+        desktopRuns.appendStep(run.id, { kind: 'error', label: `${op} "${sanitizeInlineText(effName, 120)}" failed: ${sanitizeInlineText(res.error, 200)}` })
+        const hint = buildActFailHint({ op, effName, stale: res.stale === true, bound: normalizeHwnd(run.targetHwnd) })
+        outcomes.push(`${op} "${sanitizeInlineText(effName, 120)}": FAILED (${sanitizeInlineText(res.error, 200)})${hint}`)
+        aborted = true
+      }
+    } else if (op === 'close') {
+      if (refuseIfAppNotAllowed()) continue
+      let closed = false
+      let refused = false
+      const closeDeadline = Date.now() + ACT_CLOSE_DEADLINE_MS
+      for (const candidate of prioritizedCloseButtonCandidates(LOCALE)) {
+        if (isPastDeadline(closeDeadline) || isActStopped()) break
+        if (checkRunAbort()) { refused = true; break }
+        attempted = true
+        const res = await actOnName('click', candidate.name, candidate.role, {}, actAllowForeground, closeDeadline)
+        if (isActStopped()) { aborted = true; break }
+        if (checkRunAbort()) { refused = true; break }
+        if (res && res.ok === true) {
+          if (res.blockedApp) {
+            const appLabel = sanitizeInlineText(res.blockedApp, 120)
+            desktopRuns.appendStep(run.id, { kind: 'error', label: `close executed but follow-up blocked: app "${appLabel}" not in allowed list` })
+            outcomes.push(`close: FAILED (executed, but follow-up app "${appLabel}" is not in the allowed list)`)
+            aborted = true
+            refused = true
+            break
+          }
+          if (reportIfEscalated(op, sanitizeInlineText(res.label, 120), res)) { refused = true; break }
+          if (!desktopRuns.isAppAllowed(actSettings, String(run.snapshotApp || ''))) {
+            reportPostActionAppNotAllowed(op, res.label, run.snapshotApp)
+            refused = true
+            break
+          }
+          await sleepMs(ACT_ACTION_SETTLE_MS, { shouldAbort: isActStopped })
+          if (checkRunAbort()) { refused = true; break }
+          const stepLabel = t('closed', res.label)
+          desktopRuns.appendStep(run.id, { kind: 'action', label: stepLabel })
+          if (recordFrames) await captureRunFrame(run, stepLabel, stepContext(run.snapshotApp, run.snapshotTitle))
+          outcomes.push(`close: ok ("${sanitizeInlineText(res.label, 120)}")${res.refocused ? ' (brought the window back and retried)' : ''}`)
+          closed = true
+          break
         }
-        const checked = normalizeGotoUrl(rawUrl)
-        if (!checked.ok) {
-          desktopRuns.appendStep(run.id, { kind: 'error', label: `goto failed: ${checked.error}` })
-          outcomes.push(`goto "${rawUrl.slice(0, 80)}": FAILED (${checked.error})`)
+      }
+      if (aborted) continue
+      if (refused) continue
+      if (checkRunAbort()) continue
+      if (!closed) {
+        const taken = await actSnapshot('active', actSettings)
+        if (taken && taken.blocked) {
+          const appLabel = sanitizeInlineText(taken.appName || 'unknown', 120)
+          const refusal = checkActAppAllowed(actSettings, taken.appName)
+          desktopRuns.appendStep(run.id, { kind: 'error', label: `Step refused: "${appLabel}" not allowed` })
+          outcomes.push(`REFUSED (${sanitizeInlineText(refusal, 200)})`)
           aborted = true
           continue
         }
-        /* Address-bar flow without fragile name lookups: Ctrl+L focuses the
-           bar in any browser, then the address is typed and confirmed. The
-           window handle below steers the keys to the bound window even when
-           the user clicked elsewhere; the app check stays as a backstop. */
-        if (refuseIfAppNotAllowed()) continue
-        if (isInherentlyForegroundOp('goto') && foregroundBlocked()) {
-          refuseForegroundStep('goto', checked.url)
-          continue
-        }
-        attempted = true
-        const gotoHwnd = normalizeHwnd(run.targetHwnd)
-        const res = await actInvoke({
-          action: 'gotourl',
-          text: escapeSendKeysText(checked.url),
-          app: String(run.snapshotApp || ''),
-          ...(gotoHwnd ? { hwnd: gotoHwnd } : {}),
-        })
-        if (checkRunAbort()) continue
-        if (res && res.ok === true) {
-          if (!(await actSleep(NAVIGATION_SETTLE_MS))) continue
-          const taken = await actSnapshot('active', actSettings)
-          if (taken && taken.blocked) {
-            const appLabel = sanitizeInlineText(taken.appName || 'unknown', 120)
-            const refusal = checkActAppAllowed(actSettings, taken.appName)
-            desktopRuns.appendStep(run.id, { kind: 'error', label: `goto "${sanitizeInlineText(checked.url, 120)}" blocked: app "${appLabel}" not allowed` })
-            outcomes.push(`goto "${sanitizeInlineText(checked.url, 120)}": FAILED (follow-up app "${appLabel}" is not in the allowed list: ${sanitizeInlineText(refusal, 160)})`)
-            aborted = true
+        const nodes = taken && taken.snapshot ? taken.snapshot.nodes : []
+        const picked = nodes.find((n: any) => String(n.name || '').trim() !== '') || null
+        if (!picked) {
+          desktopRuns.appendStep(run.id, { kind: 'error', label: 'close failed: empty screen' })
+          outcomes.push('close: FAILED (no target on screen)')
+          aborted = true
+        } else {
+          if (shouldBlockForeground(actSettings, actAllowForeground)) {
+            refuseForegroundStep(op, run.snapshotApp || run.snapshotTitle || picked.name || '')
             continue
           }
-          const postApp = taken && taken.snapshot ? String(taken.snapshot.appName || '') : ''
-          const postTitle = taken && taken.snapshot ? String(taken.snapshot.windowTitle || '') : ''
-          const where = taken && taken.snapshot
-            ? `"${sanitizeInlineText(postTitle || postApp || 'unknown', 120)}"`
-            : 'unknown window'
-          const stepLabel = `${t('wentto', checked.url)} → ${where}`
-          desktopRuns.appendStep(run.id, { kind: 'action', label: stepLabel })
-          if (recordFrames) await captureRunFrame(run, stepLabel, stepContext(postApp, postTitle))
-          outcomes.push(`goto "${sanitizeInlineText(checked.url, 160)}": ok (${where})`)
-        } else {
-          const detail = sanitizeInlineText(res && res.error ? res.error : 'unknown error', 200)
-          desktopRuns.appendStep(run.id, { kind: 'error', label: `goto failed: ${detail}` })
-          outcomes.push(`goto "${sanitizeInlineText(checked.url, 160)}": FAILED (${detail})`)
-          aborted = true
+          attempted = true
+          const res = await actOnName('press', String(picked.name || ''), String(picked.control || ''), { key: '%{F4}' }, actAllowForeground)
+          if (isActStopped()) { aborted = true; continue }
+          if (res.ok === true) {
+            await sleepMs(ACT_ACTION_SETTLE_MS, { shouldAbort: isActStopped })
+            if (isActStopped()) { aborted = true; continue }
+            const stepLabel = t('closed', run.snapshotApp || run.snapshotTitle || res.label)
+            desktopRuns.appendStep(run.id, { kind: 'action', label: stepLabel })
+            if (recordFrames) await captureRunFrame(run, stepLabel, stepContext(run.snapshotApp, run.snapshotTitle))
+            outcomes.push(`close: ok (Alt+F4 via "${res.label}")${res.refocused ? ' (brought the window back and retried)' : ''}`)
+          } else {
+            desktopRuns.appendStep(run.id, { kind: 'error', label: `close failed: ${res.error}` })
+            outcomes.push(`close: FAILED (${res.error})`)
+            aborted = true
+          }
         }
-      } else if (op === 'wait') {
-        const ms = Math.min(Math.max(Number(step.ms) || 1000, 200), 10000)
-        if (!(await actSleep(ms))) break
-        outcomes.push(`wait ${ms}ms: ok`)
+      }
+    } else if (op === 'goto') {
+      const rawUrl = String(step.url || '').trim()
+      if (!rawUrl) {
+        markSkipped('goto: skipped (empty url)')
+        continue
+      }
+      const checked = normalizeGotoUrl(rawUrl)
+      if (!checked.ok) {
+        desktopRuns.appendStep(run.id, { kind: 'error', label: `goto failed: ${checked.error}` })
+        outcomes.push(`goto "${rawUrl.slice(0, 80)}": FAILED (${checked.error})`)
+        aborted = true
+        continue
+      }
+      /* Address-bar flow without fragile name lookups: Ctrl+L focuses the
+         bar in any browser, then the address is typed and confirmed. The
+         window handle below steers the keys to the bound window even when
+         the user clicked elsewhere; the app check stays as a backstop. */
+      if (refuseIfAppNotAllowed()) continue
+      if (isInherentlyForegroundOp('goto') && shouldBlockForeground(actSettings, actAllowForeground)) {
+        refuseForegroundStep('goto', checked.url)
+        continue
+      }
+      attempted = true
+      const gotoHwnd = normalizeHwnd(run.targetHwnd)
+      const res = await actInvoke({
+        action: 'gotourl',
+        text: escapeSendKeysText(checked.url),
+        app: String(run.snapshotApp || ''),
+        ...(gotoHwnd ? { hwnd: gotoHwnd } : {}),
+      })
+      if (isActStopped()) { aborted = true; continue }
+      if (checkRunAbort()) continue
+      if (res && res.ok === true) {
+        await sleepMs(NAVIGATION_SETTLE_MS, { deadline: Date.now() + NAVIGATION_SETTLE_MS + 1000, shouldAbort: isActStopped })
+        if (isActStopped()) { aborted = true; continue }
+        if (checkRunAbort()) continue
+        const taken = await actSnapshot('active', actSettings)
+        if (taken && taken.blocked) {
+          const appLabel = sanitizeInlineText(taken.appName || 'unknown', 120)
+          const refusal = checkActAppAllowed(actSettings, taken.appName)
+          desktopRuns.appendStep(run.id, { kind: 'error', label: `goto "${sanitizeInlineText(checked.url, 120)}" blocked: app "${appLabel}" not allowed` })
+          outcomes.push(`goto "${sanitizeInlineText(checked.url, 120)}": FAILED (follow-up app "${appLabel}" is not in the allowed list: ${sanitizeInlineText(refusal, 160)})`)
+          aborted = true
+          continue
+        }
+        const postApp = taken && taken.snapshot ? String(taken.snapshot.appName || '') : ''
+        const postTitle = taken && taken.snapshot ? String(taken.snapshot.windowTitle || '') : ''
+        const where = taken && taken.snapshot
+          ? `"${sanitizeInlineText(postTitle || postApp || 'unknown', 120)}"`
+          : 'unknown window'
+        const stepLabel = `${t('wentto', checked.url)} → ${where}`
+        desktopRuns.appendStep(run.id, { kind: 'action', label: stepLabel })
+        if (recordFrames) await captureRunFrame(run, stepLabel, stepContext(postApp, postTitle))
+        outcomes.push(`goto "${sanitizeInlineText(checked.url, 160)}": ok (${where})`)
       } else {
-        markSkipped(`unknown op "${op}": skipped`)
+        const detail = res && res.error ? res.error : 'unknown error'
+        desktopRuns.appendStep(run.id, { kind: 'error', label: `goto failed: ${detail}` })
+        outcomes.push(`goto "${checked.url}": FAILED (${detail})`)
+        aborted = true
       }
-    }
-
-    /* A stopped/timed-out run has no active task to read: skip the final
-       screen dump instead of prompting on a finished run. */
-    if (!timeoutRecorded && !stopRecorded
-      && (run.status === 'stopped' || run.status === 'error' || run.status === 'done')) {
-      recordExternalStop()
-    }
-    const runFinishedEarly = timeoutRecorded || stopRecorded
-    let finalText = ''
-    if (runFinishedEarly) {
-      finalText = '(screen not read: run stopped)'
+    } else if (op === 'wait') {
+      const ms = Math.min(Math.max(Number(step.ms) || ACT_WAIT_DEFAULT_MS, ACT_WAIT_MIN_MS), ACT_WAIT_MAX_MS)
+      if (!(await actSleep(ms))) {
+        aborted = true
+        continue
+      }
+      outcomes.push(`wait ${ms}ms: ok`)
     } else {
-      const finalScreen = await followupScreen(run, 'active', 40, actSettings)
-      finalText = finalScreen.text
-    }
-    await desktopRuns.emitRunEvent(momai, 'desktop_run_step', { runId: run.id, kind: 'action', label: `Task ${aborted ? 'stopped' : 'done'}: ${sanitizeInlineText(objective, 160)}` })
-    /* Terminal record for the loop guard above (best-effort): a run that
-       never attempted anything (pure guardrail refusal, skips) teaches
-       nothing, so retrying it with consent is never loop-blocked. */
-    if (attempted) {
-      try {
-        const hist = Array.isArray(run.actHistory) ? run.actHistory : []
-        hist.push({ sig: callSig, ok: !aborted })
-        run.actHistory = hist.slice(-6)
-      } catch (err) {
-        void debugLog(`act history update failed: ${errorText(err)}`, momai)
-      }
-    }
-    const lines = outcomes.map((o, i) => `${i + 1}. ${o}`).join('\n')
-    const instruction = buildActTerminalInstruction({
-      aborted,
-      outcomesLength: outcomes.length,
-      stepsLength: steps.length,
-      lines,
-      finalText,
-    })
-    /* A natural completion or failure ends the run and emits the declared
-       finished event; an earlier timeout stop keeps its status. */
-    const finalStatus = run.status === 'stopped' ? 'stopped' : (aborted ? 'error' : 'done')
-    desktopRuns.finishRun(run.id, finalStatus)
-    await desktopRuns.emitRunEvent(momai, 'desktop_run_finished', { runId: run.id, status: finalStatus })
-    /* The single run card: shown only when the whole task ends. */
-    const card = desktopRuns.buildRunCard(run)
-    await attachPreview(card, run)
-    return {
-      tool: toolName,
-      structuredResponse: card,
-      instruction,
+      markSkipped(`unknown op "${op}": skipped`)
     }
   }
 
-  /* ── desktop_snapshot ── */
-  if (toolName === 'desktop_snapshot') {
-    const scope = params.scope === 'desktop' ? 'desktop' : 'active'
-    const settings = await desktopRuns.loadSettings(momai)
-    /* Task-window default: without an explicit apps scope, a run already
-       bound to a window keeps reading THAT window even when the user
-       clicked elsewhere. No binding (fresh exploration) reads the
-       foreground, as before. */
-    const taskRun = desktopRuns.latestActiveRun()
-    const taskFresh = taskRun && Date.now() - Date.parse(taskRun.updatedAt) < 10 * 60 * 1000
-    const boundHwnd = scope === 'desktop' ? 0 : normalizeHwnd(taskFresh ? taskRun.targetHwnd : 0)
-    /* Optional app scope (apps: "Name" or ["Name"]): read that program's
-       window even when it sits behind the foreground one, so user clicks
-       elsewhere don't hijack the read. */
-    let scopedHwnd = 0
-    let scopedQuery = ''
-    if (scope !== 'desktop' && params.apps !== undefined && params.apps !== null) {
-      const wanted = Array.isArray(params.apps) ? params.apps : [params.apps]
-      const query = wanted.map((a) => String(a || '').trim()).filter(Boolean).join(' ')
-      if (query) {
-        let openWindows = []
+  if (checkRunAbort()) aborted = true
+  else if (isActStopped()) aborted = true
+  const runFinishedEarly = timeoutRecorded || stopRecorded
+  const runStillActive = !runFinishedEarly && (desktopRuns.getRun(run.id) || run).status === 'active'
+  const finalScreen = runStillActive
+    ? await followupScreen(run, 'active', SNAPSHOT_FOLLOWUP_MAX_LINES, actSettings)
+    : { text: '(screen not read: run stopped)', snapshotId: null, nodes: [] }
+  await desktopRuns.emitRunEvent(momai, 'desktop_run_step', { runId: run.id, kind: 'action', label: `Task ${aborted ? 'stopped' : 'done'}: ${sanitizeInlineText(objective, 160)}` })
+  /* A natural completion or failure ends the run and emits the declared
+     finished event; an earlier timeout stop keeps its status. */
+  const finalStatus = run.status === 'stopped' ? 'stopped' : (aborted ? 'error' : 'done')
+  desktopRuns.finishRun(run.id, finalStatus)
+  await desktopRuns.emitRunEvent(momai, 'desktop_run_finished', { runId: run.id, status: finalStatus })
+  /* Terminal record for the loop guard above (best-effort): a run that
+     never attempted anything (pure guardrail refusal, skips) teaches
+     nothing, so retrying it with consent is never loop-blocked. */
+  if (attempted) {
+    try {
+      const hist = Array.isArray(run.actHistory) ? run.actHistory : []
+      hist.push({ sig: callSig, ok: !aborted })
+      run.actHistory = hist.slice(-MAX_ACT_HISTORY)
+    } catch (err) {
+      void debugLog(`act history update failed: ${errorText(err)}`, momai)
+    }
+  }
+  const lines = outcomes.map((o, i) => `${i + 1}. ${o}`).join('\n')
+  const finalText = finalScreen.text
+  const instruction = buildActTerminalInstruction({
+    aborted,
+    outcomesLength: outcomes.length,
+    stepsLength: steps.length,
+    lines,
+    finalText,
+  })
+  /* The single run card: shown only when the whole task ends. */
+  const card = desktopRuns.buildRunCard(run)
+  await attachPreview(card, run)
+  return {
+    tool: toolName,
+    structuredResponse: card,
+    instruction,
+  }
+}
+
+async function handleDesktopSnapshot(ctx: ToolContext): Promise<ToolResult> {
+  const { toolName, params, content, momai } = ctx
+  /* Everything below needs Windows UI Automation */
+  if (!uiaProvider.isSupported()) {
+    return { tool: toolName, instruction: DESKTOP_NOT_SUPPORTED_MSG }
+  }
+  const scope = params.scope === 'desktop' ? 'desktop' : 'active'
+  /* Task-window default: without an explicit apps scope, a run already
+     bound to a window keeps reading THAT window even when the user
+     clicked elsewhere. No binding (fresh exploration) reads the
+     foreground, as before. */
+  const taskRun = desktopRuns.latestActiveRun()
+  const taskFresh = isRunFresh(taskRun)
+  const boundHwnd = scope === 'desktop' ? 0 : normalizeHwnd(taskFresh ? taskRun.targetHwnd : 0)
+  /* Optional app scope (apps: "Name" or ["Name"]): read that program's
+     window even when it sits behind the foreground one, so user clicks
+     elsewhere don't hijack the read. */
+  let scopedHwnd = 0
+  let scopedQuery = ''
+  if (scope !== 'desktop' && params.apps !== undefined && params.apps !== null) {
+    const wanted = Array.isArray(params.apps) ? params.apps : [params.apps]
+    const query = wanted.map((a) => String(a || '').trim()).filter(Boolean).join(' ')
+    if (query) {
+      let openWindows = []
         try {
-          const listed = await uiaProvider.listWindows()
-          if (listed && listed.ok === true && Array.isArray(listed.windows)) openWindows = listed.windows
-        } catch (err) {
-          void debugLog(`snapshot listWindows failed: ${errorText(err)}`, momai)
-          openWindows = []
-        }
-        const found = resolveAppScope(wanted, openWindows)
-        if (found) {
-          scopedHwnd = found.hwnd
-          scopedQuery = found.query
-        } else {
-          /* Not open: fetch it in this same call (background launch, no
-             keystrokes, no focus steal) instead of bouncing the model
-             through launch + snapshot round-trips it may not have budget
-             for. Only when the model explicitly asked for this app.
-             Allowlist gates the launch before any side effect. */
+        const listed = await uiaProvider.listWindows()
+        if (listed && listed.ok === true && Array.isArray(listed.windows)) openWindows = listed.windows
+      } catch (err) {
+        void debugLog(`snapshot listWindows failed: ${errorText(err)}`, momai)
+        openWindows = []
+      }
+      const found = resolveAppScope(wanted, openWindows)
+      if (found) {
+        scopedHwnd = found.hwnd
+        scopedQuery = found.query
+      } else {
+        /* Not open: fetch it in this same call (background launch, no
+           keystrokes, no focus steal) instead of bouncing the model
+           through launch + snapshot round-trips it may not have budget
+           for. Only when the model explicitly asked for this app.
+           Allowlist gates the launch before any side effect. */
+        const settings = await desktopRuns.loadSettings(momai)
+        let fetched: { hwnd: number; query: string } | null = null
+        try {
           const launchRes = await launchAndVerify({
             query,
             settings,
             momai,
             allowWinsearch: false,
             allowForeground: false,
-            verifyRounds: 4,
-            verifyDelayMs: 1500,
+            verifyRounds: SNAPSHOT_FETCH_WAIT_ATTEMPTS,
+            verifyDelayMs: SNAPSHOT_FETCH_WAIT_INTERVAL_MS,
             probe: async () => {
               let wins = []
               try {
@@ -4046,411 +4757,478 @@ async function handleDesktopTool({ toolName, args, content, momai, threadId, con
             const appLabel = sanitizeInlineText(launchRes.app || query, 120)
             return { tool: toolName, instruction: `App "${appLabel}" is not in the allowed list. Ask the user to allow it on the MomAI Desktop page.` }
           }
-          if (!launchRes.ok || !launchRes.hwnd) {
-            return { tool: toolName, instruction: `Could not open "${sanitizeInlineText(query, 120)}" (not found in the Start index or it failed to start). Tell the user plainly instead of acting on the current screen.` }
+          fetched = launchRes.ok && launchRes.hwnd ? { hwnd: launchRes.hwnd, query } : null
           }
-          scopedHwnd = launchRes.hwnd
-          scopedQuery = query
+        catch (err) {
+          void debugLog(`snapshot launch failed: ${errorText(err)}`, momai)
+          fetched = null
         }
+        if (!fetched) {
+          return { tool: toolName, instruction: `Could not open "${sanitizeInlineText(query, 120)}" (not found in the Start index or it failed to start). Tell the user plainly instead of acting on the current screen.` }
+        }
+        scopedHwnd = fetched.hwnd
+        scopedQuery = fetched.query
       }
     }
-    /* Explicit apps scope wins; otherwise the task binding wins over the
-       foreground. */
-    const explicitScope = scopedHwnd !== 0
-    scopedHwnd = pickSnapshotHwnd(scope, scopedHwnd, boundHwnd)
-    // A freshly opened program may need a moment before its tree appears.
-    async function readTree(hwnd) {
-      let out = null
-      let err = ''
-      for (let attempt = 0; attempt < 2; attempt++) {
-        if (attempt > 0) await sleepMs(800)
-        try {
-          out = await uiaProvider.dumpTree(scope, hwnd)
-        } catch (e) {
-          err = errorText(e)
-          void debugLog(`snapshot readTree failed: ${err}`, momai)
-          out = null
-        }
-        if (out && out.ok === true && Array.isArray(out.nodes) && out.nodes.length >= 3) break
-        if (out && out.ok === true) err = ''
+  }
+  /* Explicit apps scope wins; otherwise the task binding wins over the
+     foreground. */
+  const explicitScope = scopedHwnd !== 0
+  scopedHwnd = pickSnapshotHwnd(scope, scopedHwnd, boundHwnd)
+  // A freshly opened program may need a moment before its tree appears.
+  async function readTree(hwnd: number) {
+    let out = null
+    let err = ''
+    const deadline = Date.now() + ACT_SNAPSHOT_DEADLINE_MS
+    for (let attempt = 0; attempt < SNAPSHOT_READ_ATTEMPTS; attempt++) {
+      if (attempt > 0) {
+        if (isPastDeadline(deadline)) break
+        await sleepMs(SNAPSHOT_READ_RETRY_MS, { deadline })
+        if (isPastDeadline(deadline)) break
       }
-      return { dump: out, lastError: err }
-    }
-    let read = await readTree(scopedHwnd)
-    let dump = read.dump
-    let lastError = read.lastError
-    if (scopedHwnd && (!dump || dump.boundStale === true) && !explicitScope) {
-      /* Bound window gone (no explicit scope to honor): re-find the same
-         app under a new handle; when the app itself is gone, fall back to
-         the foreground and drop the dead binding instead of failing. */
-      let reboundHwnd = 0
       try {
-        const listed = await uiaProvider.listWindows()
-        const wins = listed && listed.ok === true && Array.isArray(listed.windows) ? listed.windows : []
-        reboundHwnd = resolveStaleBinding(taskFresh ? taskRun.snapshotApp : '', wins)
-      } catch (err) {
-        void debugLog(`snapshot stale binding lookup failed: ${errorText(err)}`, momai)
-        reboundHwnd = 0
-      }
-      if (reboundHwnd) {
-        scopedHwnd = reboundHwnd
-      } else {
-        if (taskRun) {
-          try {
-            taskRun.targetHwnd = 0
-          } catch (err) {
-            void debugLog(`snapshot binding cleanup failed: ${errorText(err)}`, momai)
-          }
+        out = await uiaProvider.dumpTree(scope, hwnd)
+        if (out && typeof out.appName === 'string' && out.appName) {
+          out.appName = sanitizeInlineText(out.appName, 120)
         }
-        scopedHwnd = 0
+      } catch (e) {
+        err = errorText(e)
+        void debugLog(`snapshot readTree failed: ${err}`, momai)
+        out = null
       }
-      read = await readTree(scopedHwnd)
-      dump = read.dump
-      lastError = read.lastError
+      if (out && out.ok === true && Array.isArray(out.nodes) && out.nodes.length >= 3) break
+      if (out && out.ok === true) err = ''
     }
-    if (scopedHwnd && (!dump || dump.boundStale === true)) {
-      if (explicitScope) {
-        return { tool: toolName, instruction: `"${scopedQuery}" closed before it could be read — launch it again, then snapshot.` }
-      }
-      return { tool: toolName, instruction: 'The task window closed before it could be read — launch it again, then snapshot.' }
-    }
-    if (!dump || dump.ok !== true) {
-      const detail = (dump && dump.error ? dump.error : lastError) || 'unknown error'
-      return { tool: toolName, instruction: `Could not read the accessibility tree: ${detail}` }
-    }
-    if (!desktopRuns.isAppAllowed(settings, dump.appName)) {
-      return {
-        tool: toolName,
-        instruction: `App "${sanitizeInlineText(dump.appName || 'unknown', 120)}" is not in the allowed list. Ask the user to allow it on the MomAI Desktop page.`,
-      }
-    }
-    const assigned = uiaNodes.assignRefs(dump.nodes, { maxNodes: 120, maxDepth: 8 })
-    const snapshot = {
-      nodes: assigned.nodes,
-      truncated: assigned.truncated || dump.truncated === true,
-      totalSeen: assigned.totalSeen,
-      appName: String(dump.appName || ''),
-      windowTitle: String(dump.windowTitle || ''),
-      hwnd: normalizeHwnd(dump.hwnd),
-      scope,
-    }
-    const snapshotId = desktopRuns.putSnapshot(snapshot)
-    const objective = String(params.objective || '').slice(0, 200)
-    let run = desktopRuns.latestActiveRun()
-    const runFresh = run && Date.now() - Date.parse(run.updatedAt) < 10 * 60 * 1000
-    if (!runFresh) run = desktopRuns.createRun(objective)
-    else if (objective && !run.objective) run.objective = objective
-    run.snapshotId = snapshotId
-    /* A scoped read targets the requested app on purpose: bind the run to
-       it and never treat the (expected) app difference as focus theft. */
-    if (scopedHwnd && snapshot.hwnd) run.targetHwnd = snapshot.hwnd
-    /* Continuity guard: acting on app X and then seeing app Y means focus
-       moved (user alt-tabbed, popup stole it). Never act blindly then. */
-    const lastStep = run.steps.length > 0 ? run.steps[run.steps.length - 1] : null
-    const lastWasAction = !!lastStep && (lastStep.kind === 'action' || lastStep.kind === 'error')
-    const prevApp = run.snapshotApp
-    if (snapshot.appName) run.snapshotApp = snapshot.appName
-    if (snapshot.windowTitle) run.snapshotTitle = snapshot.windowTitle
-    let focusWarning = ''
-    if (!scopedHwnd && lastWasAction && prevApp && snapshot.appName
-      && String(prevApp).toLowerCase() !== String(snapshot.appName).toLowerCase()) {
-      const prevAppLabel = sanitizeInlineText(prevApp, 120)
-      const nextAppLabel = sanitizeInlineText(snapshot.appName, 120)
-      focusWarning = `\nATENCAO: a janela ativa mudou de "${prevAppLabel}" para "${nextAppLabel}" depois da ultima acao. Se "${nextAppLabel}" nao for o app da tarefa, PARE e avise o usuario em vez de clicar/digitar.`
-      desktopRuns.appendStep(run.id, { kind: 'error', label: t('focusChanged', prevAppLabel, nextAppLabel) })
-      /* Safe-stop: with the guard on, an unexpected app switch ends the
-         run instead of risking actions on the wrong window. */
-      const guardSettings = await desktopRuns.loadSettings(momai)
-      if (guardSettings.safeStop !== false) {
-        desktopRuns.finishRun(run.id, 'stopped')
-        desktopRuns.appendStep(run.id, { kind: 'info', label: t('stopped') })
-        await desktopRuns.emitRunEvent(momai, 'desktop_run_finished', { runId: run.id, status: 'stopped' })
-        const stopCard = desktopRuns.buildRunCard(run)
-        await attachPreview(stopCard, run)
-        return {
-          tool: toolName,
-          structuredResponse: stopCard,
-          instruction: `Execucao interrompida por seguranca: a janela ativa mudou para "${sanitizeInlineText(snapshot.appName, 120)}". Confirme o app certo com o usuario e comece de novo.`,
-        }
-      }
-    }
-    desktopRuns.appendStep(run.id, {
-      kind: 'snapshot',
-      label: t('read', snapshot.nodes.length, snapshot.windowTitle || snapshot.appName || 'screen'),
-    })
-    await desktopRuns.emitRunEvent(momai, 'desktop_run_step', {
-      runId: run.id,
-      kind: 'snapshot',
-      snapshotId,
-    })
-    /* Every desktop tool call leaves a replay frame. */
-    if (settings.recordVisuals !== false) {
-      await captureRunFrame(
-        run,
-        t('read', snapshot.nodes.length, snapshot.windowTitle || snapshot.appName || 'screen'),
-        stepContext(snapshot.appName, snapshot.windowTitle)
-      )
-    }
-    const header = formatSnapshotHeader({
-      appName: snapshot.appName,
-      windowTitle: snapshot.windowTitle,
-      snapshotId,
-      shown: Math.min(snapshot.nodes.length, 60),
-      total: snapshot.totalSeen || snapshot.nodes.length,
-      focusWarning,
-    })
-    const list = uiaNodes.formatSnapshotForLlm(snapshot, 60)
-    const tail = snapshot.truncated ? '\n(List truncated: use desktop_find to search.)' : ''
-    const opaque = uiaNodes.isTreeOpaque(snapshot.nodes) ? opaqueScreenWarning() : ''
-    /* No card here: the single run card is shown only when the task ends
-       (desktop_act done/stopped, desktop_stop_run, desktop_get_run). */
-    return {
-      tool: toolName,
-      instruction: markScreenText(`${header}\n${list}${tail}${opaque}`),
-    }
+    return { dump: out, lastError: err }
   }
-
-  /* ── desktop_find ── */
-  if (toolName === 'desktop_find') {
-    const query = String(params.query || '').trim()
-    if (!query) {
-      return { tool: toolName, instruction: 'Tell me the element name to find (query).' }
+  let read = await readTree(scopedHwnd)
+  let dump = read.dump
+  let lastError = read.lastError
+  if (scopedHwnd && (!dump || dump.boundStale === true) && !explicitScope) {
+    /* Bound window gone (no explicit scope to honor): re-find the same
+       app under a new handle; when the app itself is gone, fall back to
+       the foreground and drop the dead binding instead of failing. */
+    let reboundHwnd = 0
+    try {
+      const listed = await uiaProvider.listWindows()
+      const wins = listed && listed.ok === true && Array.isArray(listed.windows) ? listed.windows : []
+      reboundHwnd = resolveStaleBinding(taskFresh ? taskRun.snapshotApp : '', wins)
+    } catch (err) {
+      void debugLog(`snapshot stale binding lookup failed: ${errorText(err)}`, momai)
+      reboundHwnd = 0
     }
-    const resolved = resolveDesktopSnapshot(params.snapshotId)
-    if (resolved.expired) {
-      return { tool: toolName, instruction: desktopSnapshotExpiredMsg() }
-    }
-    if (!resolved.snapshot) {
-      return { tool: toolName, instruction: 'Take a desktop_snapshot first.' }
-    }
-    const matches = uiaNodes.findNodes(resolved.snapshot.nodes, query, params.role)
-    if (matches.length === 0) {
-      return { tool: toolName, instruction: buildFindMissInstruction(query, resolved.snapshot.truncated) }
-    }
-    const lines = matches.map((n) => uiaNodes.formatNodeLine(n))
-    /* Pure cache lookup: no timeline step, run creation or replay frame. */
-    return {
-      tool: toolName,
-      instruction: `Matches for "${sanitizeInlineText(query, 120)}" (snapshotId: ${resolved.snapshotId}):\n${markScreenText(lines.join('\n'))}\nUse a ref com desktop_click ou desktop_type ainda NESTA rodada, com o mesmo snapshotId, escrevendo 1 linha de progresso junto.`,
-    }
-  }
-
-  /* ── desktop_click / desktop_type / desktop_press ── */
-  if (toolName === 'desktop_click' || toolName === 'desktop_type' || toolName === 'desktop_press') {
-    const resolved = resolveDesktopSnapshot(params.snapshotId)
-    if (resolved.expired) {
-      return { tool: toolName, instruction: desktopSnapshotExpiredMsg() }
-    }
-    if (!resolved.snapshot) {
-      return { tool: toolName, instruction: 'Take a desktop_snapshot first.' }
-    }
-    const node = uiaNodes.getNodeByRef(resolved.snapshot.nodes, params.ref)
-    if (!node) {
-      return {
-        tool: toolName,
-        instruction: `Element ref "${params.ref}" is not in this snapshot. Take a new desktop_snapshot.`,
-      }
-    }
-    const settings = await desktopRuns.loadSettings(momai)
-    if (!desktopRuns.isAppAllowed(settings, resolved.snapshot.appName)) {
-      return {
-        tool: toolName,
-        instruction: `App "${sanitizeInlineText(resolved.snapshot.appName || 'unknown', 120)}" is not in the allowed list.`,
-      }
-    }
-    const actionLabel = sanitizeInlineText(toolName === 'desktop_click'
-      ? t('clicked', node.name || node.control)
-      : toolName === 'desktop_type'
-        ? t('typed', node.name || node.control)
-        : t('pressed', node.name || node.control), 160)
-    let payload
-    /* The snapshot's window handle rides along so path-mode resolution
-       starts at the snapshot's own window (refs stay valid even when the
-       user clicked elsewhere); patterns then act without focus. The
-       background-only flag rides along too when consent is missing. */
-    const snapshotHwnd = normalizeHwnd(resolved.snapshot.hwnd)
-    const hwndField = snapshotHwnd ? { hwnd: snapshotHwnd } : {}
-    const consentFlag = foregroundPayloadFlag(settings, params.allowForeground)
-    if (toolName === 'desktop_click') {
-      payload = { path: node.path, rect: node.rect, name: node.name, app: resolved.snapshot.appName, action: 'click', ...hwndField, ...consentFlag }
-    } else if (toolName === 'desktop_type') {
-      const text = String(params.text || '')
-      if (!text) {
-        return { tool: toolName, instruction: 'Tell me the text to type (text).' }
-      }
-      payload = { path: node.path, rect: node.rect, name: node.name, app: resolved.snapshot.appName, action: 'setvalue', text, submit: isTrueFlag(params.submit), ...hwndField, ...consentFlag }
+    if (reboundHwnd) {
+      scopedHwnd = reboundHwnd
     } else {
-      const key = escapeCalculatorPressKey(
-        normalizePressKey(String(params.key || '')),
-        resolved.snapshot.appName
-      )
-      if (!key) {
-        return { tool: toolName, instruction: 'Tell me the key to press (key, e.g. {ENTER}).' }
-      }
-      payload = { path: node.path, rect: node.rect, name: node.name, app: resolved.snapshot.appName, action: 'press', key, ...hwndField, ...consentFlag }
-    }
-    async function attemptAction(target) {
-      try {
-        return await uiaProvider.invokeAction({ returnTree: true, ...(target || {}) })
-      } catch (err) {
-        return { ok: false, error: errorText(err) }
-      }
-    }
-    let result = await attemptAction(payload)
-    let run = desktopRuns.latestActiveRun()
-    if (!run) run = desktopRuns.createRun(String(content || ''))
-    // Dynamic windows rebuild their tree between snapshot and action. On a
-    // "not found", refresh once and retry by element name automatically.
-    if ((!result || result.ok !== true)
-      && /nao encontrado/i.test(String((result && result.error) || ''))) {
-      try {
-        const freshScope = resolved.snapshot.scope === 'desktop' ? 'desktop' : 'active'
-        const fresh = await uiaProvider.dumpTree(freshScope, snapshotHwnd)
-        if (fresh && fresh.ok === true) {
-          const freshApp = String(fresh.appName || '')
-          if (!desktopRuns.isAppAllowed(settings, freshApp)) {
-            void debugLog(`relocation blocked: app "${freshApp || 'unknown'}" not in allowed list`, momai)
-          } else {
-            const reassigned = uiaNodes.assignRefs(fresh.nodes, { maxNodes: 120, maxDepth: 8 })
-            const freshSnapshot = {
-              nodes: reassigned.nodes,
-              truncated: reassigned.truncated || fresh.truncated === true,
-              totalSeen: reassigned.totalSeen,
-              appName: freshApp,
-              windowTitle: String(fresh.windowTitle || ''),
-              hwnd: normalizeHwnd(fresh.hwnd),
-              scope: resolved.snapshot.scope,
-            }
-            const freshId = desktopRuns.putSnapshot(freshSnapshot)
-            run.snapshotId = freshId
-            const again = uiaNodes.findNodes(freshSnapshot.nodes, node.name, node.control)
-            const relocated = pickUniqueRelocationNode(again, node)
-            if (relocated) {
-              desktopRuns.appendStep(run.id, {
-                kind: 'info',
-                label: t('relocated', node.name || node.control),
-              })
-              const freshHwnd = normalizeHwnd(freshSnapshot.hwnd)
-              payload = {
-                ...payload,
-                path: relocated.path,
-                rect: relocated.rect,
-                name: relocated.name,
-                app: freshApp,
-                ...(freshHwnd ? { hwnd: freshHwnd } : {}),
-              }
-              if (freshHwnd) run.targetHwnd = freshHwnd
-              result = await attemptAction(payload)
-            }
-          }
-        }
-      } catch (err) {
-        void debugLog(`relocation retry failed: ${errorText(err)}`, momai)
-      }
-    }
-    /* Shared autofocus (same as desktop_act): when the failure smells like
-       stolen focus, bring the snapshot's window back once and retry — but
-       only with foreground consent, since refocusing steals input. */
-    if ((!result || result.ok !== true)
-      && shouldAutoRefocus({ settings, consent: params.allowForeground, hwnd: snapshotHwnd, error: result && result.error })) {
-      try {
-        const refocus = await uiaProvider.invokeAction({ action: 'focuswindow', hwnd: snapshotHwnd })
-        if (refocus && refocus.ok === true) {
-          result = await attemptAction(payload)
-          if (result && result.ok === true) {
-            desktopRuns.appendStep(run.id, { kind: 'info', label: `${actionLabel} — brought the window back and retried` })
-          }
-        }
-      } catch (err) {
-        void debugLog(`autofocus retry failed: ${errorText(err)}`, momai)
-      }
-    }
-    if (result && result.ok === true) {
-      /* A submitted web address navigates the browser: the tree riding
-         back with the action is pre-navigation state, so settle for the
-         page and re-read instead of reporting the old screen. */
-      let followup = null
-      if (toolName === 'desktop_type' && isWebAddressSubmit(params.text, params.submit)) {
-        await sleepMs(NAVIGATION_SETTLE_MS)
-        followup = await followupScreen(run, resolved.snapshot.scope, 18, settings)
-      }
-      if (!followup) {
-        /* Fresh tree rides back inside the action result (same session):
-           only dump again when the action took a fallback path without one. */
-        followup = ingestReturnedTree(run, result, resolved.snapshot.scope, 18, settings)
-          || await followupScreen(run, resolved.snapshot.scope, 18, settings)
-      }
-      if (followup && followup.blocked) {
-        const appLabel = sanitizeInlineText(followup.appName || 'unknown', 120)
-        desktopRuns.appendStep(run.id, { kind: 'error', label: `${actionLabel} — follow-up blocked: app "${appLabel}" not in allowed list` })
-        return {
-          tool: toolName,
-          instruction: `App "${appLabel}" is not in the allowed list. Ask the user to allow it on the MomAI Desktop page. The action was completed, but its follow-up screen was withheld.`,
+      if (taskRun) {
+        try {
+          taskRun.targetHwnd = 0
+        } catch (err) {
+          void debugLog(`snapshot binding cleanup failed: ${errorText(err)}`, momai)
         }
       }
-      desktopRuns.appendStep(run.id, { kind: 'action', label: `${actionLabel} — done` })
-      await desktopRuns.emitRunEvent(momai, 'desktop_run_step', { runId: run.id, kind: 'action', label: actionLabel })
-      if (settings.recordVisuals !== false) {
-        await captureRunFrame(run, actionLabel, stepContext(resolved.snapshot.appName, resolved.snapshot.windowTitle))
-      }
-      const target = bestTypeTarget(followup.nodes)
-      const typeHint = target && toolName !== 'desktop_type'
-        ? `\nPara DIGITAR, o campo certo e a ref ${target.ref} ("${sanitizeInlineText(target.name || target.control, 120)}"): chame desktop_type {ref: ${target.ref}, snapshotId: "${followup.snapshotId}", text: "<texto da tarefa>"}.`
-        : ''
-      const nextStep = followup.text
-        ? `${actionLabel} done.\nNOVA TELA (as refs antigas morreram, use SOMENTE estas):\n${followup.text}${typeHint}\nPROXIMO PASSO OBRIGATORIO: continue a tarefa AGORA com a chamada acima, escrevendo 1 linha de progresso junto (rodadas mudas cortam suas tools). Quando a tarefa estiver CONCLUIDA (nada mais a fazer), chame desktop_stop_run para encerrar a execucao. ${DIR_NO_FINAL_YET}`
-        : JSON.stringify({
-          ok: true,
-          action: actionLabel,
-          runId: run.id,
-          next: 'A tela mudou e as refs antigas morreram: chame desktop_snapshot AGORA e use as novas refs para o proximo passo (ex.: desktop_type para digitar). Quando concluir a tarefa, chame desktop_stop_run para encerrar a execucao. Nao responda ao usuario antes de concluir.',
-        })
-      /* Text only: the replay card is attached by the host once at turn end
-         (manifest.chatHooks.onTurnEnd -> desktop_turn_card), so the chat is
-         not flooded with one card per action. */
-      return {
-        tool: toolName,
-        instruction: nextStep,
-      }
+      scopedHwnd = 0
     }
-    const detail = sanitizeInlineText(result && result.error ? result.error : 'unknown error', 200)
-    desktopRuns.appendStep(run.id, { kind: 'error', label: `${actionLabel} — failed: ${detail}` })
-    /* Foreground guard: opaque and canvas targets report background_unavailable
-       instead of silently stealing the cursor. Ask first, restore after. */
-    if (requiresForegroundEscalation(result)) {
-      const blocked = shouldBlockForeground(settings, params.allowForeground)
-      if (blocked) {
-        return {
-          tool: toolName,
-          instruction: `${buildForegroundConsentMessage(resolved.snapshot.appName, actionLabel)} Detail: ${detail}. To proceed, call ${toolName} again with the same ref plus allowForeground:true after the user confirms.`,
-        }
-      }
+    read = await readTree(scopedHwnd)
+    dump = read.dump
+    lastError = read.lastError
+  }
+  if (scopedHwnd && (!dump || dump.boundStale === true)) {
+    if (explicitScope) {
+      return { tool: toolName, instruction: `"${scopedQuery}" closed before it could be read — launch it again, then snapshot.` }
     }
-    /* Failure rides with the current screen: the retry can fix the target
-       and act in the same round. The card comes with the next success or
-       stop. */
-    const fresh = await followupScreen(run, resolved.snapshot.scope, 18, settings)
-    if (fresh.blocked) {
-      const appLabel = sanitizeInlineText(fresh.appName || 'unknown', 120)
-      return {
-        tool: toolName,
-        instruction: `${actionLabel} failed: ${detail}. The follow-up app "${appLabel}" is not in the allowed list; the screen was withheld. Ask the user to allow it on the MomAI Desktop page.`,
-      }
-    }
+    return { tool: toolName, instruction: 'The task window closed before it could be read — launch it again, then snapshot.' }
+  }
+  if (!dump || dump.ok !== true) {
+    const detail = (dump && dump.error ? dump.error : lastError) || 'unknown error'
+    return { tool: toolName, instruction: `Could not read the accessibility tree: ${detail}` }
+  }
+  const settings = await desktopRuns.loadSettings(momai)
+  if (!desktopRuns.isAppAllowed(settings, dump.appName)) {
     return {
       tool: toolName,
-      instruction: buildActionFailureInstruction({ actionLabel, detail, screenText: fresh.text }),
+      instruction: `App "${dump.appName || 'unknown'}" is not in the allowed list. Ask the user to allow it on the MomAI Desktop page.`,
     }
   }
+  const assigned = uiaNodes.assignRefs(dump.nodes, { maxNodes: SNAPSHOT_MAX_NODES, maxDepth: SNAPSHOT_MAX_DEPTH })
+  const snapshot = {
+    nodes: assigned.nodes,
+    truncated: assigned.truncated || dump.truncated === true,
+    totalSeen: assigned.totalSeen,
+    appName: String(dump.appName || ''),
+    windowTitle: String(dump.windowTitle || ''),
+    hwnd: normalizeHwnd(dump.hwnd),
+    scope,
+  }
+  const snapshotId = desktopRuns.putSnapshot(snapshot)
+  const objective = String(params.objective || '').slice(0, MAX_OBJECTIVE_LENGTH)
+  let run = desktopRuns.latestActiveRun()
+  const runFresh = isRunFresh(run)
+  if (!runFresh) run = desktopRuns.createRun(objective)
+  else if (objective && !run.objective) run.objective = objective
+  run.snapshotId = snapshotId
+  /* A scoped read targets the requested app on purpose: bind the run to
+     it and never treat the (expected) app difference as focus theft. */
+  if (scopedHwnd && snapshot.hwnd) run.targetHwnd = snapshot.hwnd
+  /* Continuity guard: acting on app X and then seeing app Y means focus
+     moved (user alt-tabbed, popup stole it). Never act blindly then. */
+  const lastStep = run.steps.length > 0 ? run.steps[run.steps.length - 1] : null
+  const lastWasAction = !!lastStep && (lastStep.kind === 'action' || lastStep.kind === 'error')
+  const prevApp = run.snapshotApp
+  if (snapshot.appName) run.snapshotApp = snapshot.appName
+  if (snapshot.windowTitle) run.snapshotTitle = snapshot.windowTitle
+  let focusWarning = ''
+  if (!scopedHwnd && lastWasAction && prevApp && snapshot.appName
+    && String(prevApp).toLowerCase() !== String(snapshot.appName).toLowerCase()) {
+    const prevAppLabel = sanitizeInlineText(prevApp, 120)
+    const nextAppLabel = sanitizeInlineText(snapshot.appName, 120)
+    focusWarning = `\nATENCAO: a janela ativa mudou de "${prevAppLabel}" para "${nextAppLabel}" depois da ultima acao. Se "${nextAppLabel}" nao for o app da tarefa, PARE e avise o usuario em vez de clicar/digitar.`
+    desktopRuns.appendStep(run.id, { kind: 'error', label: t('focusChanged', prevAppLabel, nextAppLabel) })
+    /* Safe-stop: with the guard on, an unexpected app switch ends the
+       run instead of risking actions on the wrong window. */
+    const guardSettings = await desktopRuns.loadSettings(momai)
+    if (guardSettings.safeStop !== false) {
+      desktopRuns.finishRun(run.id, 'stopped')
+      desktopRuns.appendStep(run.id, { kind: 'info', label: t('stopped') })
+      await desktopRuns.emitRunEvent(momai, 'desktop_run_finished', { runId: run.id, status: 'stopped' })
+      const stopCard = desktopRuns.buildRunCard(run)
+      await attachPreview(stopCard, run)
+      return {
+        tool: toolName,
+        structuredResponse: stopCard,
+        instruction: `Execucao interrompida por seguranca: a janela ativa mudou para "${sanitizeInlineText(snapshot.appName, 120)}". Confirme o app certo com o usuario e comece de novo.`,
+      }
+    }
+  }
+  desktopRuns.appendStep(run.id, {
+    kind: 'snapshot',
+    label: t('read', snapshot.nodes.length, snapshot.windowTitle || snapshot.appName || 'screen'),
+  })
+  await desktopRuns.emitRunEvent(momai, 'desktop_run_step', {
+    runId: run.id,
+    kind: 'snapshot',
+    snapshotId,
+  })
+  /* Every desktop tool call leaves a replay frame. */
+  if (settings.recordVisuals !== false) {
+    await captureRunFrame(
+      run,
+      t('read', snapshot.nodes.length, snapshot.windowTitle || snapshot.appName || 'screen'),
+      stepContext(snapshot.appName, snapshot.windowTitle)
+    )
+  }
+  const header = formatSnapshotHeader({
+    appName: snapshot.appName,
+    windowTitle: snapshot.windowTitle,
+    snapshotId,
+    shown: Math.min(snapshot.nodes.length, SNAPSHOT_MAIN_MAX_LINES),
+    total: snapshot.totalSeen || snapshot.nodes.length,
+    focusWarning,
+  })
+  const list = uiaNodes.formatSnapshotForLlm(snapshot, SNAPSHOT_MAIN_MAX_LINES)
+  const tail = snapshot.truncated ? '\n(List truncated: use desktop_find to search.)' : ''
+  const opaque = uiaNodes.isTreeOpaque(snapshot.nodes) ? opaqueScreenWarning() : ''
+  /* No card here: the single run card is shown only when the task ends
+     (desktop_act done/stopped, desktop_stop_run, desktop_get_run). */
+  return {
+    tool: toolName,
+    instruction: markScreenText(`${header}\n${list}${tail}${opaque}`),
+  }
+}
 
-  return { tool: toolName, instruction: `Unknown desktop tool: ${toolName}` }
+async function handleDesktopFind(ctx: ToolContext): Promise<ToolResult> {
+  const { toolName, params, content, momai } = ctx
+  /* Everything below needs Windows UI Automation */
+  if (!uiaProvider.isSupported()) {
+    return { tool: toolName, instruction: DESKTOP_NOT_SUPPORTED_MSG }
+  }
+  const query = String(params.query || '').trim()
+  if (!query) {
+    return { tool: toolName, instruction: 'Tell me the element name to find (query).' }
+  }
+  const resolved = resolveDesktopSnapshot(params.snapshotId)
+  if (resolved.expired) {
+    return { tool: toolName, instruction: desktopSnapshotExpiredMsg() }
+  }
+  if (!resolved.snapshot) {
+    return { tool: toolName, instruction: 'Take a desktop_snapshot first.' }
+  }
+  const matches = uiaNodes.findNodes(resolved.snapshot.nodes, query, params.role)
+  if (matches.length === 0) {
+    return { tool: toolName, instruction: buildFindMissInstruction(query, resolved.snapshot.truncated) }
+  }
+  const lines = matches.map((n: any) => uiaNodes.formatNodeLine(n))
+  /* Pure cache lookup: no timeline mutation, no replay frame capture. */
+  return {
+    tool: toolName,
+    instruction: `Matches for "${query}" (snapshotId: ${resolved.snapshotId}):\n${markScreenText(lines.join('\n'))}\nUse a ref com desktop_click ou desktop_type ainda NESTA rodada, com o mesmo snapshotId, escrevendo 1 linha de progresso junto.`,
+  }
+}
+
+async function handleDesktopPointerTool(ctx: ToolContext): Promise<ToolResult> {
+  const { toolName, params, content, momai } = ctx
+  /* Everything below needs Windows UI Automation */
+  if (!uiaProvider.isSupported()) {
+    return { tool: toolName, instruction: DESKTOP_NOT_SUPPORTED_MSG }
+  }
+  const resolved = resolveDesktopSnapshot(params.snapshotId)
+  if (resolved.expired) {
+    return { tool: toolName, instruction: desktopSnapshotExpiredMsg() }
+  }
+  if (!resolved.snapshot) {
+    return { tool: toolName, instruction: 'Take a desktop_snapshot first.' }
+  }
+  const node = uiaNodes.getNodeByRef(resolved.snapshot.nodes, params.ref)
+  if (!node) {
+    return {
+      tool: toolName,
+      instruction: `Element ref "${params.ref}" is not in this snapshot. Take a new desktop_snapshot.`,
+    }
+  }
+  const settings = await desktopRuns.loadSettings(momai)
+  if (!desktopRuns.isAppAllowed(settings, resolved.snapshot.appName)) {
+    return {
+      tool: toolName,
+      instruction: `App "${sanitizeInlineText(resolved.snapshot.appName || 'unknown', 120)}" is not in the allowed list.`,
+    }
+  }
+  const actionLabel = sanitizeInlineText(toolName === 'desktop_click'
+    ? t('clicked', node.name || node.control)
+    : toolName === 'desktop_type'
+      ? t('typed', node.name || node.control)
+      : t('pressed', node.name || node.control), 160)
+  let payload
+  /* The snapshot's window handle rides along so path-mode resolution
+     starts at the snapshot's own window (refs stay valid even when the
+     user clicked elsewhere); patterns then act without focus. The
+     background-only flag rides along too when consent is missing. */
+  const snapshotHwnd = normalizeHwnd(resolved.snapshot.hwnd)
+  const hwndField = snapshotHwnd ? { hwnd: snapshotHwnd } : {}
+  const consentFlag = foregroundPayloadFlag(settings, params.allowForeground)
+  if (toolName === 'desktop_click') {
+    payload = { path: node.path, rect: node.rect, name: node.name, app: resolved.snapshot.appName, action: 'click', ...hwndField, ...consentFlag }
+  } else if (toolName === 'desktop_type') {
+    const text = String(params.text || '')
+    if (!text) {
+      return { tool: toolName, instruction: 'Tell me the text to type (text).' }
+    }
+    payload = { path: node.path, rect: node.rect, name: node.name, app: resolved.snapshot.appName, action: 'setvalue', text, submit: isTrueFlag(params.submit), ...hwndField, ...consentFlag }
+  } else {
+    const key = escapeCalculatorPressKey(
+      normalizePressKey(String(params.key || '')),
+      resolved.snapshot.appName
+    )
+    if (!key) {
+      return { tool: toolName, instruction: 'Tell me the key to press (key, e.g. {ENTER}).' }
+    }
+    payload = { path: node.path, rect: node.rect, name: node.name, app: resolved.snapshot.appName, action: 'press', key, ...hwndField, ...consentFlag }
+    }
+  async function attemptAction(target: Record<string, any>) {
+    try {
+      return await uiaProvider.invokeAction({ returnTree: true, ...(target || {}) })
+    } catch (err) {
+      return { ok: false, error: errorText(err) }
+    }
+    }
+  let result = await attemptAction(payload)
+  let run = desktopRuns.latestActiveRun()
+  if (!run) run = desktopRuns.createRun(String(content || ''))
+  // Dynamic windows rebuild their tree between snapshot and action. On a
+  // "not found", refresh once and retry by element name automatically.
+  if ((!result || result.ok !== true)
+    && /nao encontrado/i.test(String((result && result.error) || ''))) {
+    try {
+      const freshScope = resolved.snapshot.scope === 'desktop' ? 'desktop' : 'active'
+      const fresh = await uiaProvider.dumpTree(freshScope, snapshotHwnd)
+      if (fresh && fresh.ok === true) {
+        const freshApp = String(fresh.appName || '')
+        let freshSnapshot: any = null
+        if (!desktopRuns.isAppAllowed(settings, freshApp)) {
+          void debugLog(`relocation blocked: app "${freshApp || 'unknown'}" not in allowed list`, momai)
+        } else {
+          const reassigned = uiaNodes.assignRefs(fresh.nodes, { maxNodes: SNAPSHOT_MAX_NODES, maxDepth: SNAPSHOT_MAX_DEPTH })
+          freshSnapshot = {
+            nodes: reassigned.nodes,
+            truncated: reassigned.truncated || fresh.truncated === true,
+            totalSeen: reassigned.totalSeen,
+            appName: freshApp,
+            windowTitle: String(fresh.windowTitle || ''),
+            hwnd: normalizeHwnd(fresh.hwnd),
+            scope: resolved.snapshot.scope,
+          }
+        }
+        if (freshSnapshot) {
+          const freshId = desktopRuns.putSnapshot(freshSnapshot)
+          run.snapshotId = freshId
+          const again = uiaNodes.findNodes(freshSnapshot.nodes, node.name, node.control)
+          const relocated = pickUniqueRelocationNode(again, node)
+          if (relocated) {
+            desktopRuns.appendStep(run.id, {
+              kind: 'info',
+              label: t('relocated', node.name || node.control),
+            })
+            const freshHwnd = normalizeHwnd(freshSnapshot.hwnd)
+            payload = {
+              ...payload,
+              path: relocated.path,
+              rect: relocated.rect,
+              name: relocated.name,
+              app: freshSnapshot.appName,
+              ...(freshHwnd ? { hwnd: freshHwnd } : {}),
+            }
+            if (freshHwnd) run.targetHwnd = freshHwnd
+            result = await attemptAction(payload)
+          }
+        }
+      }
+    } catch (err) {
+      void debugLog(`relocation retry failed: ${errorText(err)}`, momai)
+    }
+  }
+  /* Shared autofocus (same as desktop_act): when the failure smells like
+     stolen focus, bring the snapshot's window back once and retry — but
+     only with foreground consent, since refocusing steals input. */
+  if ((!result || result.ok !== true)
+    && shouldAutoRefocus({ settings, consent: params.allowForeground, hwnd: snapshotHwnd, error: result && result.error })) {
+    try {
+      const refocus = await uiaProvider.invokeAction({ action: 'focuswindow', hwnd: snapshotHwnd })
+      if (refocus && refocus.ok === true) {
+        result = await attemptAction(payload)
+        if (result && result.ok === true) {
+          desktopRuns.appendStep(run.id, { kind: 'info', label: `${actionLabel} — brought the window back and retried` })
+        }
+      }
+    } catch {
+      /* keep the original failure below */
+    }
+  }
+  if (result && result.ok === true) {
+    /* A submitted web address navigates the browser: the tree riding
+       back with the action is pre-navigation state, so settle for the
+       page and re-read instead of reporting the old screen. */
+    let followup = null
+    if (toolName === 'desktop_type' && isWebAddressSubmit(params.text, params.submit)) {
+      await sleepMs(NAVIGATION_SETTLE_MS)
+      followup = await followupScreen(run, resolved.snapshot.scope, SNAPSHOT_FOLLOWUP_ACTION_LINES, settings)
+    }
+    if (!followup) {
+      /* Fresh tree rides back inside the action result (same session):
+         only dump again when the action took a fallback path without one. */
+      followup = ingestReturnedTree(run, result, resolved.snapshot.scope, 18, settings)
+        || await followupScreen(run, resolved.snapshot.scope, SNAPSHOT_FOLLOWUP_ACTION_LINES, settings)
+    }
+    if (followup && (followup as any).blocked) {
+      const appLabel = sanitizeInlineText((followup as any).appName || 'unknown', 120)
+      desktopRuns.appendStep(run.id, { kind: 'error', label: `${actionLabel} — follow-up blocked: app "${appLabel}" not in allowed list` })
+      return {
+        tool: toolName,
+        instruction: `App "${appLabel}" is not in the allowed list. Ask the user to allow it on the MomAI Desktop page. The action was completed, but its follow-up screen was withheld.`,
+      }
+    }
+    desktopRuns.appendStep(run.id, { kind: 'action', label: `${actionLabel} — done` })
+    await desktopRuns.emitRunEvent(momai, 'desktop_run_step', { runId: run.id, kind: 'action', label: actionLabel })
+    if (settings.recordVisuals !== false) {
+      await captureRunFrame(run, actionLabel, stepContext(resolved.snapshot.appName, resolved.snapshot.windowTitle))
+    }
+    const target = bestTypeTarget(followup.nodes)
+    const typeHint = target && toolName !== 'desktop_type'
+      ? `\nPara DIGITAR, o campo certo e a ref ${target.ref} ("${sanitizeInlineText(target.name || target.control, 120)}"): chame desktop_type {ref: ${target.ref}, snapshotId: "${followup.snapshotId}", text: "<texto da tarefa>"}.`
+      : ''
+    const nextStep = followup.text
+      ? `${actionLabel} done.\nNOVA TELA (as refs antigas morreram, use SOMENTE estas):\n${followup.text}${typeHint}\nPROXIMO PASSO OBRIGATORIO: continue a tarefa AGORA com a chamada acima, escrevendo 1 linha de progresso junto (rodadas mudas cortam suas tools). Quando a tarefa estiver CONCLUIDA (nada mais a fazer), chame desktop_stop_run para encerrar a execucao. ${DIR_NO_FINAL_YET}`
+      : JSON.stringify({
+        ok: true,
+        action: actionLabel,
+        runId: run.id,
+        next: 'A tela mudou e as refs antigas morreram: chame desktop_snapshot AGORA e use as novas refs para o proximo passo (ex.: desktop_type para digitar). Quando concluir a tarefa, chame desktop_stop_run para encerrar a execucao. Nao responda ao usuario antes de concluir.',
+      })
+    /* Text only: the replay card is attached by the host once at turn end
+       (manifest.chatHooks.onTurnEnd -> desktop_turn_card), so the chat is
+       not flooded with one card per action. */
+    return {
+      tool: toolName,
+      instruction: nextStep,
+    }
+  }
+  const detail = sanitizeInlineText(result && result.error ? result.error : 'unknown error', 200)
+  desktopRuns.appendStep(run.id, { kind: 'error', label: `${actionLabel} — failed: ${detail}` })
+  /* Foreground guard: opaque and canvas targets report background_unavailable
+     instead of silently stealing the cursor. Ask first, restore after. */
+  if (requiresForegroundEscalation(result)) {
+    const blocked = shouldBlockForeground(settings, params.allowForeground)
+    if (blocked) {
+      return {
+        tool: toolName,
+        instruction: `${buildForegroundConsentMessage(resolved.snapshot.appName, actionLabel)} Detail: ${detail}. To proceed, call ${toolName} again with the same ref plus allowForeground:true after the user confirms.`,
+      }
+    }
+  }
+  /* Failure rides with the current screen: the retry can fix the target
+     and act in the same round. The card comes with the next success or
+     stop. */
+  const fresh = await followupScreen(run, resolved.snapshot.scope, SNAPSHOT_FOLLOWUP_ACTION_LINES, settings)
+  if (fresh && (fresh as any).blocked) {
+    const appLabel = sanitizeInlineText((fresh as any).appName || 'unknown', 120)
+    return {
+      tool: toolName,
+      instruction: `${actionLabel} failed: ${detail}. The follow-up app "${appLabel}" is not in the allowed list; the screen was withheld. Ask the user to allow it on the MomAI Desktop page.`,
+    }
+  }
+  return {
+    tool: toolName,
+    instruction: buildActionFailureInstruction({ actionLabel, detail, screenText: fresh.text }),
+  }
+}
+
+const DESKTOP_TOOL_HANDLERS: HandlerMap = {
+  desktop_turn_card: handleDesktopTurnCard,
+  desktop_list_runs: handleDesktopListRuns,
+  desktop_get_run: handleDesktopGetRun,
+  desktop_get_frames: handleDesktopGetFrames,
+  desktop_settings: handleDesktopSettings,
+  desktop_page_settings: handleDesktopPageSettings as (ctx: ToolContext) => Promise<ToolResult>,
+  desktop_stop_run: handleDesktopStopRun,
+  desktop_launch: handleDesktopLaunch,
+  desktop_describe: handleDesktopDescribe,
+  desktop_screenshot: handleDesktopScreenshot,
+  desktop_show_image: handleDesktopShowImage,
+  desktop_act: handleDesktopAct,
+  desktop_snapshot: handleDesktopSnapshot,
+  desktop_find: handleDesktopFind,
+  desktop_click: handleDesktopPointerTool,
+  desktop_type: handleDesktopPointerTool,
+  desktop_press: handleDesktopPointerTool,
+}
+
+const desktopToolRegistry = createToolRegistry<ToolContext, ToolResult>(
+  DESKTOP_TOOL_HANDLERS,
+  (name) => ({ tool: name, instruction: `Unknown desktop tool: ${name}` })
+)
+
+async function handleDesktopTool(input: {
+  toolName?: unknown
+  args?: unknown
+  content?: unknown
+  momai?: unknown
+  threadId?: unknown
+  context?: unknown
+}): Promise<ToolResult> {
+  const ctx: ToolContext = {
+    toolName: String(input.toolName || ''),
+    params: input.args && typeof input.args === 'object' ? (input.args as Record<string, any>) : {},
+    content: String(input.content || ''),
+    momai: (input.momai || {}) as Record<string, any>,
+    threadId: input.threadId,
+    context: input.context,
+  }
+  return await desktopToolRegistry.dispatch(ctx.toolName, ctx)
 }
 
 /* ──────────────────────────────────────────────
    Search Terms
    ────────────────────────────────────────────── */
 
-function extractSearchTerms(raw) {
+function extractSearchTerms(raw: unknown): string {
   const q = String(raw || '').trim()
   const removePatterns = [
     /^(abra|abrir|abra o|abra a|abre|abre o|abre a)\s+/i,
@@ -4488,7 +5266,7 @@ const PROGRAM_ALIASES = {
   terminal: ['prompt', 'cmd'],
 }
 
-function resolveProgramAlias(raw) {
+function resolveProgramAlias(raw: unknown): string {
   const norm = normalizeAccents(raw).trim().replace(/\s+/g, ' ')
   if (!norm) return ''
   for (const [canonical, aliases] of Object.entries(PROGRAM_ALIASES)) {
@@ -4498,7 +5276,7 @@ function resolveProgramAlias(raw) {
   return norm
 }
 
-function parseStartAppsOutput(stdout) {
+function parseStartAppsOutput(stdout: unknown): Array<{ name: string; appId: string }> {
   const text = String(stdout || '').trim()
   if (!text) return []
   let parsed = null
@@ -4509,7 +5287,7 @@ function parseStartAppsOutput(stdout) {
     return []
   }
   const list = Array.isArray(parsed) ? parsed : [parsed]
-  const out = []
+  const out: Array<{ name: string; appId: string }> = []
   for (const entry of list) {
     if (!entry || typeof entry !== 'object') continue
     const name = String(entry.Name ?? entry.name ?? '').trim()
@@ -4519,7 +5297,7 @@ function parseStartAppsOutput(stdout) {
   return out
 }
 
-function buildStartAppsLaunchCommand(appId) {
+function buildStartAppsLaunchCommand(appId: unknown): { ok: boolean; command?: string; error?: string } {
   const id = String(appId || '').trim()
   if (!id) return { ok: false, error: 'Empty AppID' }
   if (/[\u0000-\u001f"'`\u007f]/.test(id)) return { ok: false, error: 'Invalid AppID' }
@@ -4528,17 +5306,17 @@ function buildStartAppsLaunchCommand(appId) {
   return { ok: true, command: `Start-Process 'shell:AppsFolder\\${id}'` }
 }
 
-function buildStartAppsLaunchInvocation(appId) {
+function buildStartAppsLaunchInvocation(appId: unknown): { ok: true; file: string; args: string[] } | { ok: false; error?: string } {
   const built = buildStartAppsLaunchCommand(appId)
   if (!built.ok) return { ok: false, error: built.error }
   return {
     ok: true,
     file: 'powershell.exe',
-    args: ['-NoProfile', '-NonInteractive', '-Command', built.command],
+    args: ['-NoProfile', '-NonInteractive', '-Command', built.command || ''],
   }
 }
 
-function findBestStartApp(candidates, query) {
+function findBestStartApp(candidates: unknown, query: unknown): { name: string; appId: string } | null {
   const list = Array.isArray(candidates) ? candidates : []
   if (list.length === 0) return null
   const rawQuery = String(query || '').trim()
@@ -4565,16 +5343,16 @@ function findBestStartApp(candidates, query) {
 
 /* Auto-open only accepts an exact name match; display score bonuses (Start
    app +0.05, category/path hints) must never manufacture a perfect match. */
-function pickAutoOpenItem(scored) {
+function pickAutoOpenItem(scored: unknown): any {
   const list = Array.isArray(scored) ? scored : []
-  return list.find((item) => item && item.exact === true) || null
+  return list.find((item: any) => item && item.exact === true) || null
 }
 
-function isShellAppsFolderPath(value) {
+function isShellAppsFolderPath(value: unknown): boolean {
   return /^shell:appsfolder\\/i.test(String(value || '').trim())
 }
 
-function isProgramLaunchPath(value) {
+function isProgramLaunchPath(value: unknown): boolean {
   const raw = String(value || '').trim()
   if (!raw) return false
   if (isShellAppsFolderPath(raw)) return true
@@ -4591,7 +5369,7 @@ const FOREGROUND_METHODS = new Set([
   'mouse', 'mouse-rect', 'sendkeys', 'sendkeys-rect', 'winsearch', 'gotourl', 'foreground',
 ])
 
-function requiresForegroundEscalation(result) {
+function requiresForegroundEscalation(result: Record<string, any> | null | undefined): boolean {
   if (!result || typeof result !== 'object') return false
   const delivery = String(result.delivery || '').toLowerCase()
   if (delivery === 'foreground') return true
@@ -4604,7 +5382,7 @@ function requiresForegroundEscalation(result) {
 
 /* Generic truthy flag: hosts stringify booleans ("True"), so true, "true"
    (any case, trimmed) and 1 all count. Anything else is false. */
-function isTrueFlag(value) {
+function isTrueFlag(value: unknown): boolean {
   if (value === true) return true
   if (typeof value === 'number') return value === 1
   if (typeof value === 'string') return value.trim().toLowerCase() === 'true'
@@ -4612,7 +5390,7 @@ function isTrueFlag(value) {
 }
 
 /* Generic falsy flag: mirror of isTrueFlag for explicit opt-outs. */
-function isFalseFlag(value) {
+function isFalseFlag(value: unknown): boolean {
   if (value === false) return true
   if (typeof value === 'string') return value.trim().toLowerCase() === 'false'
   return false
@@ -4620,11 +5398,11 @@ function isFalseFlag(value) {
 
 /* Explicit foreground consent, tolerant to hosts that stringify booleans
    ("True"). Anything else stays a refusal — consent must be explicit. */
-function isForegroundConsent(value) {
+function isForegroundConsent(value: unknown): boolean {
   return isTrueFlag(value)
 }
 
-function shouldBlockForeground(settings, explicitConsent) {
+function shouldBlockForeground(settings: any, explicitConsent?: unknown): boolean {
   return desktopRuns.shouldBlockForegroundPolicy(settings, explicitConsent)
 }
 
@@ -4632,7 +5410,7 @@ function shouldBlockForeground(settings, explicitConsent) {
    pattern-first ops (click/type) attempt the background and are judged by
    the delivery they report; inherently-foreground ops (goto/press/keystroke
    launches) are refused BEFORE touching input. Same rule as the primitives. */
-function isInherentlyForegroundOp(op) {
+function isInherentlyForegroundOp(op: unknown): boolean {
   const v = String(op || '').trim().toLowerCase()
   return v === 'goto' || v === 'press' || v === 'winsearch'
 }
@@ -4640,13 +5418,13 @@ function isInherentlyForegroundOp(op) {
 /* Allowlist verdict for a window desktop_act just bound to: null when the
    run may continue, refusal text when it must stop. Same gate as the
    snapshot/primitive path, now covering the preferred batched tool. */
-function checkActAppAllowed(settings, appName) {
+function checkActAppAllowed(settings: any, appName: unknown): string | null {
   if (desktopRuns.isAppAllowed(settings, appName)) return null
   const app = String(appName || 'unknown').trim() || 'unknown'
   return `App "${app}" is not in the allowed list. Ask the user to allow it on the MomAI Desktop page, then run again.`
 }
 
-function buildForegroundRefusal(op, label) {
+function buildForegroundRefusal(op: unknown, label: unknown): string {
   const name = String(op || 'this step').trim() || 'this step'
   const target = String(label || '').trim()
   return `${name} "${target}" needs the foreground (mouse/keyboard) but the guardrails forbid it. Ask the user for permission, then call the tool again with allowForeground:true — or relax the guardrail on the MomAI Desktop page.`
@@ -4656,7 +5434,7 @@ function buildForegroundRefusal(op, label) {
    window and retry once when the failure smells like stolen focus — but
    only when the foreground is allowed, since refocusing steals input.
    Pure so the policy stays covered by tests. */
-function shouldAutoRefocus(input) {
+function shouldAutoRefocus(input: Record<string, any>): boolean {
   const src = input && typeof input === 'object' ? input : {}
   if (!normalizeHwnd(src.hwnd)) return false
   if (shouldBlockForeground(src.settings, src.consent)) return false
@@ -4667,17 +5445,17 @@ function shouldAutoRefocus(input) {
    consent, the automation script stays background-only and reports
    background_unavailable instead of moving the mouse or typing. Pure so
    the flag rule stays covered by tests. */
-function foregroundPayloadFlag(settings, consent) {
+function foregroundPayloadFlag(settings: any, consent: unknown): Record<string, unknown> {
   return shouldBlockForeground(settings, consent) ? { backgroundOnly: true } : {}
 }
 
-function buildForegroundConsentMessage(appName, actionLabel) {
+function buildForegroundConsentMessage(appName: unknown, actionLabel: unknown): string {
   const app = String(appName || 'this app').trim() || 'this app'
   const action = String(actionLabel || 'this action').trim() || 'this action'
   return `Preciso assumir o primeiro plano para ${action} em "${app}": esse alvo nao responde em segundo plano. Vou devolver o foco e o cursor logo depois. Confirme para continuar em primeiro plano ou cancele para manter tudo em segundo plano.`
 }
 
-async function debugLog(msg, momai?) {
+async function debugLog(msg: string, momai?: any) {
   if (!process.env.DEBUG && !process.env.MOMAI_DEBUG) return
   try {
     if (momai?.debug) momai.debug(msg)
@@ -4906,7 +5684,7 @@ const HOST_ONLY_TOOLS = new Set(['desktop_turn_card', 'desktop_page_settings'])
 const CONTROL_TOOL_NAMES = new Set(['desktop_stop_run'])
 let executeTail = Promise.resolve()
 
-async function executeTool({ content, args, toolName, momai, threadId, context }: any) {
+async function executeTool({ content, args, toolName, momai, threadId, context }: { content?: unknown; args?: any; toolName?: unknown; momai?: any; threadId?: unknown; context?: any }) {
   const text = String(content || '').trim()
   await debugLog(`execute called: toolName=${toolName}, text="${text.slice(0, 80)}"`, momai)
 
@@ -4915,12 +5693,12 @@ async function executeTool({ content, args, toolName, momai, threadId, context }
      sees/uses the exposed tool list and unknown calls fall through to the
      explicit unknown-tool response below. desktop_page_settings is a page
      route hook and rejects model/chat calls inside handleDesktopTool. */
-  const isDesktopHostHook = HOST_ONLY_TOOLS.has(toolName)
+  const isDesktopHostHook = typeof toolName === 'string' && HOST_ONLY_TOOLS.has(toolName)
   const isExposedDesktopTool = typeof toolName === 'string'
     && toolName.startsWith('desktop_')
     && EXPOSED_TOOL_NAMES.has(toolName)
   if (isDesktopHostHook || isExposedDesktopTool) {
-    return await handleDesktopTool({ toolName, args, content, momai, threadId, context })
+    return await handleDesktopTool({ toolName, args, content, momai, threadId, context } as any)
   }
 
     /* ── open_local_item ── */
@@ -4949,7 +5727,7 @@ async function executeTool({ content, args, toolName, momai, threadId, context }
       if (result.ok) {
         /* Text only: the single run card appears at the end of the task. */
         let run = desktopRuns.latestActiveRun()
-        const runFresh = run && Date.now() - Date.parse(run.updatedAt) < 10 * 60 * 1000
+        const runFresh = isRunFresh(run)
         if (!runFresh) run = desktopRuns.createRun(`Abrir ${targetName}`)
         const opened = await openedItemScreen(run, openedItemQuery(targetName || targetPath), openSettings)
         if (opened) {
@@ -4977,20 +5755,23 @@ async function executeTool({ content, args, toolName, momai, threadId, context }
     const searchTerms = extractSearchTerms(rawQuery)
     await debugLog(`search: raw="${rawQuery.slice(0, 80)}" terms="${searchTerms.slice(0, 80)}"`, momai)
 
-    const allItems = getOrRefreshIndex()
+    const allItems = await getOrRefreshIndex()
     await debugLog(`scan: total=${allItems.length} items in index (built ${SCAN_CACHE.buildMs}ms${SCAN_CACHE.partial ? ', partial' : ''})`, momai)
 
     const searchStartedAt = Date.now()
     const indexVocab = getVocabulary()
     const normSearchTerms = normalizeAccents(searchTerms).trim()
     const searchWords = effectiveQueryWords(normSearchTerms, indexVocab)
+    const queryContext = buildQueryContext(searchTerms, indexVocab)
+    const preparedItems = SCAN_CACHE.prepared || allItems.map(prepareItem)
 
-    let scored = allItems
-      .map((item) => {
-        const detailed = scoreItemDetailed(item, searchTerms, { vocab: indexVocab, qWords: searchWords })
-        return { ...item, score: detailed.score, exact: detailed.exact }
-      })
-      .filter((item) => item.score > 0.1)
+    let scored: Array<{ item: ScanItem; score: number; exact?: boolean }> = []
+    for (const prepared of preparedItems) {
+      const scoredItem = scorePreparedItem(prepared, queryContext)
+      if (scoredItem.score > 0.1) {
+        scored.push({ item: prepared.item, score: scoredItem.score, exact: scoredItem.exact })
+      }
+    }
 
     /* Merge the same source the taskbar search uses (Get-StartApps): Store
        apps such as Calculator never appear in the file-system index, so they
@@ -5008,10 +5789,12 @@ async function executeTool({ content, args, toolName, momai, threadId, context }
           const score = Math.max(direct, aliasScore)
           if (score > 0.3) {
             scored.push({
-              name: app.name,
-              path: `shell:AppsFolder\\${app.appId}`,
-              type: 'Programa',
-              category: inferCategory(app.name, ''),
+              item: {
+                name: app.name,
+                path: `shell:AppsFolder\\${app.appId}`,
+                type: 'Programa',
+                category: inferCategory(app.name, ''),
+              },
               score: Math.min(score + 0.05, 1.0),
               exact: score >= 1.0,
             })
@@ -5027,12 +5810,12 @@ async function executeTool({ content, args, toolName, momai, threadId, context }
 
     await debugLog(`scored: ${scored.length} results after filtering (threshold=0.1)`, momai)
     await debugLog(
-      `search "${rawQuery.slice(0, 40)}": ${scored.length} results in ${Date.now() - searchStartedAt}ms ` +
+      `search "${rawQuery.slice(0, MAX_LOG_QUERY_LENGTH)}": ${scored.length} results in ${Date.now() - searchStartedAt}ms ` +
         `(index ${allItems.length} items, built ${SCAN_CACHE.buildMs}ms${SCAN_CACHE.partial ? ', partial' : ''})`,
       momai
     )
     if (scored.length > 0) {
-      const top3 = scored.slice(0, 3).map(i => `${i.name}(${Math.round(i.score*100)}% ${i.type})`).join(', ')
+      const top3 = scored.slice(0, 3).map(i => `${i.item.name}(${Math.round(i.score * 100)}% ${i.item.type})`).join(', ')
       await debugLog(`top: ${top3}`, momai)
     }
 
@@ -5051,38 +5834,38 @@ async function executeTool({ content, args, toolName, momai, threadId, context }
       const perfectMatch = pickAutoOpenItem(scored)
       if (perfectMatch) {
         const autoSettings = await desktopRuns.loadSettings(momai)
-        if (isProgramLaunchPath(perfectMatch.path)) {
+        if (isProgramLaunchPath(perfectMatch.item.path)) {
           const refusal = checkLaunchIdentityAllowed(autoSettings, {
-            query: perfectMatch.name || openedItemQuery(perfectMatch.path),
+            query: perfectMatch.item.name || openedItemQuery(perfectMatch.item.path),
             appName: '',
           })
           if (refusal) {
             return {
               tool: 'search_local_items',
               instruction: JSON.stringify({
-                results: scored.map((item) => ({ name: item.name, path: item.path, type: item.type, category: item.category, score: Math.round(item.score * 100) / 100 })),
+                results: scored.map(({ item, score }) => ({ name: item.name, path: item.path, type: item.type, category: item.category, score: Math.round(score * 100) / 100 })),
                 total: scored.length,
                 message: refusal,
               }),
             }
           }
         }
-        const result = await openItem(perfectMatch.path)
+        const result = await openItem(perfectMatch.item.path)
         if (result.ok) {
           /* Text only: the single run card appears at the end of the task. */
           let run = desktopRuns.latestActiveRun()
-          const runFresh = run && Date.now() - Date.parse(run.updatedAt) < 10 * 60 * 1000
-          if (!runFresh) run = desktopRuns.createRun(`Abrir ${perfectMatch.name}`)
-          const opened = await openedItemScreen(run, openedItemQuery(perfectMatch.name || perfectMatch.path), autoSettings)
+          const runFresh = isRunFresh(run)
+          if (!runFresh) run = desktopRuns.createRun(`Abrir ${perfectMatch.item.name}`)
+          const opened = await openedItemScreen(run, openedItemQuery(perfectMatch.item.name || perfectMatch.item.path), autoSettings)
           if (opened) {
-            desktopRuns.appendStep(run.id, { kind: 'action', label: `Aberto "${perfectMatch.name}"` })
-            await desktopRuns.emitRunEvent(momai, 'desktop_run_step', { runId: run.id, kind: 'action', label: `Aberto "${perfectMatch.name}"` })
+            desktopRuns.appendStep(run.id, { kind: 'action', label: `Aberto "${perfectMatch.item.name}"` })
+            await desktopRuns.emitRunEvent(momai, 'desktop_run_step', { runId: run.id, kind: 'action', label: `Aberto "${perfectMatch.item.name}"` })
           }
           return {
             tool: 'search_local_items',
             instruction: buildOpenItemInstruction({
-              message: `"${perfectMatch.name}" encontrado e aberto automaticamente.`,
-              path: perfectMatch.path,
+              message: `"${perfectMatch.item.name}" encontrado e aberto automaticamente.`,
+              path: perfectMatch.item.path,
               screenText: opened ? opened.text : '',
             }),
           }
@@ -5093,7 +5876,7 @@ async function executeTool({ content, args, toolName, momai, threadId, context }
     return {
       tool: 'search_local_items',
       instruction: JSON.stringify({
-        results: scored.map((item) => ({ name: item.name, path: item.path, type: item.type, category: item.category, score: Math.round(item.score * 100) / 100 })),
+        results: scored.map(({ item, score }) => ({ name: item.name, path: item.path, type: item.type, category: item.category, score: Math.round(score * 100) / 100 })),
         total: scored.length,
         message: scored.length === 1
           ? `Encontrado 1 resultado para "${rawQuery}". Abra com open_local_item e continue a tarefa com desktop_snapshot.`
@@ -5104,11 +5887,11 @@ async function executeTool({ content, args, toolName, momai, threadId, context }
 
     return {
       tool: typeof toolName === 'string' && toolName ? toolName : 'unknown',
-      instruction: `Unknown tool "${String(toolName || '')}". Use one of the exposed MomAI Desktop tools.`,
+      instruction: `Unknown tool "${String(toolName || '')}" (Unknown desktop tool). Use one of the exposed MomAI Desktop tools.`,
     }
 }
 
-function execute(input) {
+function execute(input: any): Promise<any> {
   const toolName = input && input.toolName
   if (CONTROL_TOOL_NAMES.has(toolName)) return executeTool(input || {})
   const run = executeTail.then(() => executeTool(input || {}), () => executeTool(input || {}))
@@ -5124,8 +5907,26 @@ module.exports = {
 /* Funções puras exportadas apenas para testes unitários (sem I/O).
    O host lê apenas `.tools` e `.execute`; este campo é aditivo e não
    altera o comportamento de runtime. */
+function resetRuntimeCachesForTests(): void {
+  SCAN_CACHE.items = null
+  SCAN_CACHE.prepared = null
+  SCAN_CACHE.vocab = null
+  SCAN_CACHE.timestamp = 0
+  SCAN_CACHE.buildMs = 0
+  SCAN_CACHE.partial = false
+  indexPromise = null
+  START_APPS_CACHE.items = null
+  START_APPS_CACHE.timestamp = 0
+  startAppsInFlight = null
+  frameStates.clear()
+  runFramesPruneAt = 0
+  runFramesPruneInFlight = null
+  capturesPruneAt = 0
+  capturesPruneInFlight = null
+}
+
 module.exports.__internals = {
-  setUiaProvider(provider) {
+  setUiaProvider(provider: any) {
     uiaProvider = provider || defaultUiaProvider
   },
   handleDesktopTool,
@@ -5222,6 +6023,19 @@ module.exports.__internals = {
   isModelToolCall,
   resolveImagePath,
   buildImageCardPayload,
+  errorMessage,
+  buildSnapshotResult,
+  fetchStartApps,
+  mapWithConcurrency,
+  prioritizedCloseButtonCandidates,
+  isRunFresh,
+  captureRunFrame,
+  listRunFrames,
+  resetRuntimeCachesForTests,
+  sleepMs,
+  envPath,
+  getOrRefreshIndex,
+  scoreItem,
 }
 
 

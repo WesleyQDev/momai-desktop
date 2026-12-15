@@ -28,7 +28,7 @@ const dataDir =
 
 const storageBase = wpath.join(dataDir, 'extensions', skillId)
 
-function send(msg) {
+function send(msg: any) {
   try {
     if (typeof process.send === 'function') process.send(msg)
   } catch {
@@ -124,7 +124,7 @@ function reloadRuntimeSafely() {
   }
 }
 
-async function handleExecute(msg) {
+async function handleExecute(msg: any) {
   const { requestId, payload } = msg
   try {
     if (!runtime) runtime = loadRuntime()
@@ -152,7 +152,7 @@ function reloadWhenIdle() {
   reloadRuntimeSafely()
 }
 
-function enqueueExecute(msg) {
+function enqueueExecute(msg: any) {
   if (msg.reset !== false) resetRequested = true
   pendingExecutions++
   const task = async () => {

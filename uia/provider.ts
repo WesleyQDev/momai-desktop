@@ -4,7 +4,7 @@ const nodeOs = require('node:os')
 const nodeCrypto = require('node:crypto')
 
 let execFileImpl = childProcess.execFile
-let platformOverride = null
+let platformOverride: string | null = null
 
 const MAX_PAYLOAD_BYTES = 64 * 1024
 const MAX_CONCURRENT_SCRIPTS = 2
@@ -46,7 +46,7 @@ function isSupported() {
   return (platformOverride || process.platform) === 'win32'
 }
 
-function normalizeWindowHandle(value, opts?: { allowOmitted?: boolean }) {
+function normalizeWindowHandle(value: unknown, opts?: { allowOmitted?: boolean }) {
   const allowOmitted = !!(opts && opts.allowOmitted === true)
   if (allowOmitted) {
     if (value === undefined || value === null || value === '' || value === 0 || value === '0') return 0
@@ -56,7 +56,7 @@ function normalizeWindowHandle(value, opts?: { allowOmitted?: boolean }) {
   return n
 }
 
-function buildActionPayload(action, defaults) {
+function buildActionPayload(action: unknown, defaults: Record<string, any> | null) {
   const base = action && typeof action === 'object' ? action : {}
   const payload = defaults ? { ...defaults, ...base } : base
   const text = JSON.stringify(payload)
@@ -600,13 +600,13 @@ module.exports.__internals = {
   captureCacheRoot,
   createPrivateCaptureTarget,
   MAX_PAYLOAD_BYTES,
-  setExecFileForTests: (fn) => {
+  setExecFileForTests: (fn: any) => {
     execFileImpl = fn || childProcess.execFile
   },
   resetExecFileForTests: () => {
     execFileImpl = childProcess.execFile
   },
-  setPlatformForTests: (platform) => {
+  setPlatformForTests: (platform: any) => {
     platformOverride = platform || null
   },
   resetPlatformForTests: () => {
