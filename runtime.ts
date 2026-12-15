@@ -3,7 +3,8 @@ const path = require('node:path')
 const nodeUrl = require('node:url')
 const { exec } = require('node:child_process')
 const uiaNodes = require('./uia/nodes.ts')
-const uiaProvider = require('./uia/provider.ts')
+const defaultUiaProvider = require('./uia/provider.ts')
+let uiaProvider = defaultUiaProvider
 const desktopRuns = require('./desktop/runs.ts')
 
 /* ──────────────────────────────────────────────
@@ -1204,9 +1205,9 @@ function buildActTerminalInstruction(input) {
   const lines = String(src.lines || '')
   const finalText = String(src.finalText || '')
   if (src.aborted === true) {
-    return `TASK STOPPED at step ${src.outcomesLength} of ${src.stepsLength}:\n${lines}\nCURRENT SCREEN:\n${finalText}\nDecida: ajuste e chame desktop_act de novo, ou avise o usuario. Nao explique passo manual. Keep the final update to 2 short sentences.`
+    return `TASK STOPPED at step ${src.outcomesLength} of ${src.stepsLength}:\n${lines}\nCURRENT SCREEN:\n${finalText}\nDecida: ajuste o plano e tente de novo com os passos restantes, ou avise o usuario. Nao explique passo manual. Keep the final update to 2 short sentences.`
   }
-  return `TASK DONE (${src.outcomesLength}/${src.stepsLength}):\n${lines}\nCURRENT SCREEN:\n${finalText}\nDONE confirma só os passos — confira se o OBJETIVO está 100% cumprido: se faltar algo, chame desktop_act de novo com os passos restantes NUMA chamada em vez de resumir. Só resuma quando tudo estiver feito, e nunca despeje instruções manuais para o usuário.`
+  return `TASK DONE (${src.outcomesLength}/${src.stepsLength}):\n${lines}\nCURRENT SCREEN:\n${finalText}\nDONE confirma só os passos — confira se o OBJETIVO está 100% cumprido: se faltar algo, execute os passos restantes NUMA chamada nova em vez de resumir. Só resuma quando tudo estiver feito, e nunca despeje instruções manuais para o usuário.`
 }
 
 /* Loop guard: fingerprint of an act plan so an identical failed sequence
@@ -2665,17 +2666,75 @@ async function handleDesktopTool({ toolName, args, content, momai, threadId, con
       return { tool: toolName, instruction: DESKTOP_NOT_SUPPORTED_MSG }
     }
     const objective = String(params.objective || content || 'Desktop task').slice(0, 200)
-    let run = desktopRuns.latestActiveRun()
-    const runFresh = run && Date.now() - Date.parse(run.updatedAt) < 10 * 60 * 1000
-    if (!runFresh) run = desktopRuns.createRun(objective)
-    else if (!run.objective) run.objective = objective
-    /* Normalize after the run exists: calculator scoping reads the bound
-       app of a continuing run (referencing it earlier hits the TDZ). */
-    steps = normalizeCalculatorSteps(steps, { appName: run.snapshotApp })
+    let activeRun = desktopRuns.latestActiveRun()
+    const runFresh = activeRun && Date.now() - Date.parse(activeRun.updatedAt) < 10 * 60 * 1000
+    /* Normalize before creating the run and before enforcing the cap:
+       calculator scoping reads the bound app of a continuing run, and
+       select/scroll expansion must count against the 100-step ceiling. */
+    steps = normalizeCalculatorSteps(steps, { appName: runFresh ? activeRun.snapshotApp : undefined })
     steps = normalizeSelectScrollSteps(steps)
+    if (steps.length === 0 || steps.length > 100) {
+      return { tool: toolName, instruction: 'Give me steps: [{op:"launch"|"click"|"type"|"press"|"wait", ...}]. Max 100 steps after expanding select/scroll.' }
+    }
+    let run = runFresh ? activeRun : desktopRuns.createRun(objective)
+    if (!run.objective) run.objective = objective
     const actSettings = await desktopRuns.loadSettings(momai)
     const recordFrames = resolveRecordFrames(actSettings, params)
     const actAllowForeground = isForegroundConsent(params.allowForeground)
+    const outcomes = []
+    let aborted = false
+    let attempted = false
+    let stopRecorded = false
+    let timeoutRecorded = false
+    let actionCount = 0
+    const maxActions = actSettings.maxSteps > 0 ? actSettings.maxSteps : 50
+    const maxRunMs = actSettings.maxRunMinutes > 0 ? actSettings.maxRunMinutes * 60000 : 0
+    const runStartedAt = Date.parse(run.createdAt) || Date.now()
+    /* DONE is only reported when every step really executed: anything
+       skipped (or failed) makes the task INCOMPLETE, never DONE. */
+    const markSkipped = (msg) => {
+      outcomes.push(msg)
+      aborted = true
+    }
+    const recordExternalStop = () => {
+      if (stopRecorded) return
+      stopRecorded = true
+      aborted = true
+      outcomes.push(run.status === 'stopped' ? 'run stopped by user' : `run already ${String(run.status || 'finished')}`)
+    }
+    const recordTimeout = () => {
+      if (timeoutRecorded) return
+      timeoutRecorded = true
+      aborted = true
+      desktopRuns.finishRun(run.id, 'stopped')
+      desktopRuns.appendStep(run.id, { kind: 'error', label: `Limite de tempo (${actSettings.maxRunMinutes} min)` })
+      outcomes.push(`limite de tempo atingido (${actSettings.maxRunMinutes} min) — run encerrada`)
+    }
+    /* Single abort check used at the loop top and inside every wait/retry:
+       stop_run flips the shared run status, and a wall-clock limit can fire
+       during a long wait just as well as between steps. */
+    const checkRunAbort = () => {
+      if (stopRecorded || timeoutRecorded) return true
+      if (run.status === 'stopped' || run.status === 'error' || run.status === 'done') {
+        recordExternalStop()
+        return true
+      }
+      if (maxRunMs > 0 && Date.now() - runStartedAt > maxRunMs) {
+        recordTimeout()
+        return true
+      }
+      return false
+    }
+    const actSleep = async (ms) => {
+      const end = Date.now() + Math.max(0, Number(ms) || 0)
+      while (true) {
+        if (checkRunAbort()) return false
+        const remaining = end - Date.now()
+        if (remaining <= 0) break
+        await sleepMs(Math.min(50, remaining))
+      }
+      return !checkRunAbort()
+    }
     /* Loop guard: the same plan failing identically twice already proved it
        doesn't work — refuse a third identical run so rounds aren't burned
        in a loop. Successes and different plans reset the count. */
@@ -2684,7 +2743,7 @@ async function handleDesktopTool({ toolName, args, content, momai, threadId, con
     if (repeatCheck.blocked) {
       return {
         tool: toolName,
-        instruction: `Same sequence already failed ${repeatCheck.fails} times identically — refusing to burn more rounds on it. Change the plan instead: different element names (confirm with desktop_snapshot first), a different order, or fewer steps (type once and move with Tab/Enter instead of clicking field by field). Don't call desktop_act again with these steps.`,
+        instruction: `Same sequence already failed ${repeatCheck.fails} times identically — refusing to burn more rounds on it. Change the plan instead: different element names (confirm with desktop_snapshot first), a different order, or fewer steps (type once and move with Tab/Enter instead of clicking field by field). Don't repeat this step sequence.`,
       }
     }
 
@@ -2692,7 +2751,8 @@ async function handleDesktopTool({ toolName, args, content, momai, threadId, con
       let best = null
       const boundHwnd = scope === 'desktop' ? 0 : normalizeHwnd(run.targetHwnd)
       for (let attempt = 0; attempt < 3; attempt++) {
-        if (attempt > 0) await sleepMs(800)
+        if (checkRunAbort()) return best
+        if (attempt > 0 && !(await actSleep(800))) return best
         try {
           const dump = await uiaProvider.dumpTree(scope === 'desktop' ? 'desktop' : 'active', boundHwnd)
           if (dump && dump.ok === true && Array.isArray(dump.nodes) && dump.nodes.length >= 3) {
@@ -2813,11 +2873,13 @@ async function handleDesktopTool({ toolName, args, content, momai, threadId, con
         for (const hwnd of scopes) {
           const tries = hwnd ? 1 : 2
           for (let attempt = 0; attempt < tries; attempt++) {
+            if (checkRunAbort()) return { ok: false, error: 'run stopped' }
             const res = await attemptMerged(round, hwnd)
+            if (checkRunAbort()) return { ok: false, error: 'run stopped' }
             if (res && res.ok === true) return handleSuccess(res)
             if (res && res.error) lastError = String(res.error)
             if (res && res.boundStale === true) sawStale = true
-            await sleepMs(700)
+            if (!(await actSleep(700))) return { ok: false, error: 'run stopped' }
           }
         }
       }
@@ -2837,9 +2899,12 @@ async function handleDesktopTool({ toolName, args, content, momai, threadId, con
          refocusing steals input. Anything else stops with the real reason. */
       if (shouldAutoRefocus({ settings: actSettings, consent: allowForeground, hwnd: boundHwnd, error: lastError })) {
         const refocus = await actInvoke({ action: 'focuswindow', hwnd: boundHwnd })
+        if (checkRunAbort()) return { ok: false, error: 'run stopped' }
         if (refocus && refocus.ok === true) {
           for (const round of rounds) {
+            if (checkRunAbort()) return { ok: false, error: 'run stopped' }
             const res = await attemptMerged(round, boundHwnd)
+            if (checkRunAbort()) return { ok: false, error: 'run stopped' }
             if (res && res.ok === true) {
               const out = handleSuccess(res)
               out.refocused = true
@@ -2847,7 +2912,7 @@ async function handleDesktopTool({ toolName, args, content, momai, threadId, con
             }
             if (res && res.error) lastError = String(res.error)
             if (res && res.boundStale === true) sawStale = true
-            await sleepMs(700)
+            if (!(await actSleep(700))) return { ok: false, error: 'run stopped' }
           }
         } else if (refocus && /window_gone/i.test(String(refocus.error || ''))) {
           run.targetHwnd = 0
@@ -2859,28 +2924,28 @@ async function handleDesktopTool({ toolName, args, content, momai, threadId, con
       return { ok: false, error: formatActMissError(name, role, lastError) }
     }
 
-    const outcomes = []
-    let aborted = false
-    /* DONE is only reported when every step really executed: anything
-       skipped (or failed) makes the task INCOMPLETE, never DONE. */
-    const markSkipped = (msg) => {
-      outcomes.push(msg)
-      aborted = true
-    }
     /* Call-level foreground consent (params.allowForeground): inherently-
        foreground steps (press/goto/keystroke launch) are refused BEFORE
-       touching input; pattern-first steps run and are judged by the
-       delivery they report. A run that never attempted anything records
-       no loop-guard history, so retrying it with consent is never blocked. */
+       touching input; pattern-first steps run in background-only mode and
+       are judged by the delivery they report. If the provider still reports
+       a foreground delivery, the action already happened: report that
+       honestly instead of claiming it was refused. A run that never
+       attempted anything records no loop-guard history, so retrying it with
+       consent is never blocked. */
     const foregroundBlocked = () => shouldBlockForeground(actSettings, actAllowForeground)
     const refuseForegroundStep = (opName, targetName) => {
       desktopRuns.appendStep(run.id, { kind: 'error', label: `${opName} "${targetName}" refused: foreground not allowed` })
       outcomes.push(`${opName} "${targetName}": REFUSED (${buildForegroundRefusal(opName, targetName)})`)
       aborted = true
     }
-    const refuseIfEscalated = (opName, targetName, res) => {
-      if (requiresForegroundEscalation(res) && foregroundBlocked()) {
-        refuseForegroundStep(opName, targetName)
+    const reportExecutedForegroundViolation = (opName, targetName) => {
+      desktopRuns.appendStep(run.id, { kind: 'error', label: `${opName} "${targetName}" executed via foreground; aborting after (foreground not allowed)` })
+      outcomes.push(`${opName} "${targetName}": executed via foreground — guardrail violation (foreground not allowed); aborting after`)
+      aborted = true
+    }
+    const reportIfEscalated = (opName, targetName, res) => {
+      if (requiresForegroundEscalation(res) && shouldBlockForeground(actSettings, actAllowForeground)) {
+        reportExecutedForegroundViolation(opName, targetName)
         return true
       }
       return false
@@ -2899,34 +2964,27 @@ async function handleDesktopTool({ toolName, args, content, momai, threadId, con
       aborted = true
       return true
     }
-    let attempted = false
-    const maxActions = actSettings.maxSteps > 0 ? actSettings.maxSteps : 50
-    const maxRunMs = actSettings.maxRunMinutes > 0 ? actSettings.maxRunMinutes * 60000 : 0
-    const runStartedAt = Date.parse(run.createdAt) || Date.now()
-    let actionCount = 0
-    /* Page-configured limits: cap action steps and total run time so a
-       runaway task stops itself instead of burning rounds forever. */
-    const checkLimits = () => {
+    const reportPostActionAppNotAllowed = (opName, targetName, appName) => {
+      const app = String(appName || 'unknown')
+      desktopRuns.appendStep(run.id, { kind: 'error', label: `${opName} "${targetName}" executed; bound app "${app}" not in allowed list — aborting after` })
+      outcomes.push(`${opName} "${targetName}": executed, then aborted (App "${app}" is not in the allowed list)`)
+      aborted = true
+    }
+    const checkActionLimit = () => {
       if (actionCount >= maxActions) {
         outcomes.push(`limite de passos atingido (${maxActions}) — pare aqui`)
         desktopRuns.appendStep(run.id, { kind: 'error', label: `Limite de passos (${maxActions})` })
         aborted = true
         return false
       }
-      if (maxRunMs > 0 && Date.now() - runStartedAt > maxRunMs) {
-        desktopRuns.finishRun(run.id, 'stopped')
-        desktopRuns.appendStep(run.id, { kind: 'error', label: `Limite de tempo (${actSettings.maxRunMinutes} min)` })
-        outcomes.push(`limite de tempo atingido (${actSettings.maxRunMinutes} min) — run encerrada`)
-        aborted = true
-        return false
-      }
       return true
     }
     for (let i = 0; i < steps.length && !aborted; i++) {
+      if (checkRunAbort()) break
       const step = steps[i] && typeof steps[i] === 'object' ? steps[i] : {}
       const op = String(step.op || '')
       if (isDesktopActActionOp(op)) {
-        if (!checkLimits()) break
+        if (!checkActionLimit()) break
         actionCount++
       }
       if (op === 'launch') {
@@ -2970,16 +3028,17 @@ async function handleDesktopTool({ toolName, args, content, momai, threadId, con
           }
         }
         {
-          await sleepMs(2000)
+          if (!(await actSleep(2000))) continue
           /* Cold starts leave a nameless transition window behind: poll
              until the new app owns the foreground (or attempts run out),
              so verification, subtitles and next steps see the real app. */
           let taken = null
           for (let waitRound = 0; waitRound < 5 && !aborted; waitRound++) {
-            if (waitRound > 0) await sleepMs(1500)
+            if (waitRound > 0 && !(await actSleep(1500))) break
             taken = await actSnapshot('active')
             if (taken && taken.snapshot.appName) break
           }
+          if (checkRunAbort()) continue
           const where = taken ? `"${taken.snapshot.windowTitle || taken.snapshot.appName}"` : 'unknown window'
           const postApp = taken ? String(taken.snapshot.appName || '') : ''
           const postTitle = taken ? String(taken.snapshot.windowTitle || '') : ''
@@ -3101,15 +3160,14 @@ async function handleDesktopTool({ toolName, args, content, momai, threadId, con
             : { key: escapeCalculatorPressKey(normalizePressKey(String(step.key || '')), run.snapshotApp) }
         attempted = true
         const res = await actOnName(action, effName, effRole, extra, actAllowForeground)
+        if (checkRunAbort()) break
         if (res.ok === true) {
-          if (refuseIfEscalated(op, effName || effRole, res)) continue
+          if (reportIfEscalated(op, effName || effRole, res)) continue
           if (!desktopRuns.isAppAllowed(actSettings, String(run.snapshotApp || ''))) {
-            desktopRuns.appendStep(run.id, { kind: 'error', label: `${op} "${effName}" blocked: app "${run.snapshotApp}" not in allowed list` })
-            outcomes.push(`${op} "${effName}": FAILED (App "${run.snapshotApp}" is not in the allowed list)`)
-            aborted = true
+            reportPostActionAppNotAllowed(op, effName, run.snapshotApp)
             continue
           }
-          await sleepMs(600)
+          if (!(await actSleep(600))) break
           const stepLabel = op === 'click' ? t('clicked', res.label) : op === 'type' ? t('typed', res.label) : t('pressed', res.label)
           desktopRuns.appendStep(run.id, { kind: 'action', label: stepLabel })
           if (recordFrames) await captureRunFrame(run, stepLabel, stepContext(run.snapshotApp, run.snapshotTitle))
@@ -3153,9 +3211,14 @@ async function handleDesktopTool({ toolName, args, content, momai, threadId, con
             }
             if (pressTarget) {
               const pressRes = await actOnName('press', String(pressTarget.name || ''), String(pressTarget.control || ''), { key: fallbackKey }, actAllowForeground)
+              if (checkRunAbort()) break
               if (pressRes && pressRes.ok === true) {
-                if (refuseIfEscalated('press', pressRes.label, pressRes)) continue
-                await sleepMs(600)
+                if (reportIfEscalated('press', pressRes.label, pressRes)) continue
+                if (!desktopRuns.isAppAllowed(actSettings, String(run.snapshotApp || ''))) {
+                  reportPostActionAppNotAllowed('press', pressRes.label, run.snapshotApp)
+                  continue
+                }
+                if (!(await actSleep(600))) break
                 const stepLabel = t('pressed', pressRes.label)
                 desktopRuns.appendStep(run.id, { kind: 'action', label: stepLabel })
                 if (recordFrames) await captureRunFrame(run, stepLabel, stepContext(run.snapshotApp, run.snapshotTitle))
@@ -3174,11 +3237,18 @@ async function handleDesktopTool({ toolName, args, content, momai, threadId, con
         let closed = false
         let refused = false
         for (const candidate of closeButtonCandidates()) {
+          if (checkRunAbort()) { refused = true; break }
           attempted = true
           const res = await actOnName('click', candidate.name, candidate.role, {}, actAllowForeground)
+          if (checkRunAbort()) { refused = true; break }
           if (res && res.ok === true) {
-            if (refuseIfEscalated(op, res.label, res)) { refused = true; break }
-            await sleepMs(600)
+            if (reportIfEscalated(op, res.label, res)) { refused = true; break }
+            if (!desktopRuns.isAppAllowed(actSettings, String(run.snapshotApp || ''))) {
+              reportPostActionAppNotAllowed(op, res.label, run.snapshotApp)
+              refused = true
+              break
+            }
+            if (!(await actSleep(600))) { refused = true; break }
             const stepLabel = t('closed', res.label)
             desktopRuns.appendStep(run.id, { kind: 'action', label: stepLabel })
             if (recordFrames) await captureRunFrame(run, stepLabel, stepContext(run.snapshotApp, run.snapshotTitle))
@@ -3188,6 +3258,7 @@ async function handleDesktopTool({ toolName, args, content, momai, threadId, con
           }
         }
         if (refused) continue
+        if (checkRunAbort()) continue
         if (!closed) {
           const taken = await actSnapshot('active')
           const nodes = taken ? taken.snapshot.nodes : []
@@ -3203,8 +3274,14 @@ async function handleDesktopTool({ toolName, args, content, momai, threadId, con
             }
             attempted = true
             const res = await actOnName('press', String(picked.name || ''), String(picked.control || ''), { key: '%{F4}' }, actAllowForeground)
+            if (checkRunAbort()) continue
             if (res.ok === true) {
-              await sleepMs(600)
+              if (reportIfEscalated('close', res.label, res)) continue
+              if (!desktopRuns.isAppAllowed(actSettings, String(run.snapshotApp || ''))) {
+                reportPostActionAppNotAllowed('close', res.label, run.snapshotApp)
+                continue
+              }
+              if (!(await actSleep(600))) break
               const stepLabel = t('closed', run.snapshotApp || run.snapshotTitle || res.label)
               desktopRuns.appendStep(run.id, { kind: 'action', label: stepLabel })
               if (recordFrames) await captureRunFrame(run, stepLabel, stepContext(run.snapshotApp, run.snapshotTitle))
@@ -3246,8 +3323,9 @@ async function handleDesktopTool({ toolName, args, content, momai, threadId, con
           app: String(run.snapshotApp || ''),
           ...(gotoHwnd ? { hwnd: gotoHwnd } : {}),
         })
+        if (checkRunAbort()) continue
         if (res && res.ok === true) {
-          await sleepMs(NAVIGATION_SETTLE_MS)
+          if (!(await actSleep(NAVIGATION_SETTLE_MS))) continue
           const taken = await actSnapshot('active')
           const where = taken ? `"${taken.snapshot.windowTitle || taken.snapshot.appName}"` : 'unknown window'
           const stepLabel = `${t('wentto', checked.url)} → ${where}`
@@ -3262,14 +3340,27 @@ async function handleDesktopTool({ toolName, args, content, momai, threadId, con
         }
       } else if (op === 'wait') {
         const ms = Math.min(Math.max(Number(step.ms) || 1000, 200), 10000)
-        await sleepMs(ms)
+        if (!(await actSleep(ms))) break
         outcomes.push(`wait ${ms}ms: ok`)
       } else {
         markSkipped(`unknown op "${op}": skipped`)
       }
     }
 
-    const finalScreen = await followupScreen(run, 'active', 40)
+    /* A stopped/timed-out run has no active task to read: skip the final
+       screen dump instead of prompting on a finished run. */
+    if (!timeoutRecorded && !stopRecorded
+      && (run.status === 'stopped' || run.status === 'error' || run.status === 'done')) {
+      recordExternalStop()
+    }
+    const runFinishedEarly = timeoutRecorded || stopRecorded
+    let finalText = ''
+    if (runFinishedEarly) {
+      finalText = '(screen not read: run stopped)'
+    } else {
+      const finalScreen = await followupScreen(run, 'active', 40)
+      finalText = finalScreen.text
+    }
     await desktopRuns.emitRunEvent(momai, 'desktop_run_step', { runId: run.id, kind: 'action', label: `Task ${aborted ? 'stopped' : 'done'}: ${objective}` })
     /* Terminal record for the loop guard above (best-effort): a run that
        never attempted anything (pure guardrail refusal, skips) teaches
@@ -3284,7 +3375,6 @@ async function handleDesktopTool({ toolName, args, content, momai, threadId, con
       }
     }
     const lines = outcomes.map((o, i) => `${i + 1}. ${o}`).join('\n')
-    const finalText = finalScreen.text
     const instruction = buildActTerminalInstruction({
       aborted,
       outcomesLength: outcomes.length,
@@ -3915,7 +4005,7 @@ function checkActAppAllowed(settings, appName) {
 function buildForegroundRefusal(op, label) {
   const name = String(op || 'this step').trim() || 'this step'
   const target = String(label || '').trim()
-  return `${name} "${target}" needs the foreground (mouse/keyboard) but the guardrails forbid it. Ask the user for permission, then call desktop_act again with allowForeground:true — or relax the guardrail on the MomAI Desktop page.`
+  return `${name} "${target}" needs the foreground (mouse/keyboard) but the guardrails forbid it. Ask the user for permission, then call the tool again with allowForeground:true — or relax the guardrail on the MomAI Desktop page.`
 }
 
 /* Shared autofocus decision (primitives + desktop_act): refocus the acted
@@ -3956,8 +4046,7 @@ async function debugLog(msg, momai) {
    Module Exports
    ────────────────────────────────────────────── */
 
-module.exports = {
-  tools: [
+const TOOLS = [
     {
       name: 'search_local_items',
       description: 'Busca pastas, arquivos, programas e aplicativos no computador local por nome. Uma busca basta: nao repita com parafrases, decida pelo score. Depois de escolher o caminho, chame open_local_item: ele ja devolve a tela da janela aberta com as refs. Nao pare para perguntar quando a tarefa tem proximos passos (clicar, digitar, automatizar). Retorna caminhos absolutos com score de confianca.',
@@ -4164,16 +4253,31 @@ module.exports = {
         },
       },
     },
-  ],
+]
 
-  async execute({ content, args, toolName, momai, threadId, context }) {
-    const text = String(content || '').trim()
-    await debugLog(`execute called: toolName=${toolName}, text="${text.slice(0, 80)}"`, momai)
+const EXPOSED_TOOL_NAMES = new Set(TOOLS.map((tool) => tool.name))
+const HOST_ONLY_TOOLS = new Set(['desktop_turn_card', 'desktop_page_settings'])
+/* Control calls must reach the shared run store while a long execute is
+   still awaiting provider I/O (e.g., stop a running desktop_act). */
+const CONTROL_TOOL_NAMES = new Set(['desktop_stop_run'])
+let executeTail = Promise.resolve()
 
-    /* ── desktop_* (computer use via accessibility tree) ── */
-    if (typeof toolName === 'string' && toolName.startsWith('desktop_')) {
-      return await handleDesktopTool({ toolName, args, content, momai, threadId, context })
-    }
+async function executeTool({ content, args, toolName, momai, threadId, context }: any) {
+  const text = String(content || '').trim()
+  await debugLog(`execute called: toolName=${toolName}, text="${text.slice(0, 80)}"`, momai)
+
+  /* ── exposed desktop_* tools + explicit host-only hooks ──
+     Hidden tools (desktop_act) are NOT dispatched here: the model only
+     sees/uses the exposed tool list and unknown calls fall through to the
+     explicit unknown-tool response below. desktop_page_settings is a page
+     route hook and rejects model/chat calls inside handleDesktopTool. */
+  const isDesktopHostHook = HOST_ONLY_TOOLS.has(toolName)
+  const isExposedDesktopTool = typeof toolName === 'string'
+    && toolName.startsWith('desktop_')
+    && EXPOSED_TOOL_NAMES.has(toolName)
+  if (isDesktopHostHook || isExposedDesktopTool) {
+    return await handleDesktopTool({ toolName, args, content, momai, threadId, context })
+  }
 
     /* ── open_local_item ── */
     if (toolName === 'open_local_item') {
@@ -4214,7 +4318,8 @@ module.exports = {
     }
 
     /* ── search_local_items ── */
-    const rawQuery = toolName === 'search_local_items' ? (String(args?.query || '')).trim() : text
+    else if (toolName === 'search_local_items') {
+    const rawQuery = String(args?.query || '').trim()
     const searchTerms = extractSearchTerms(rawQuery)
     await debugLog(`search: raw="${rawQuery.slice(0, 80)}" terms="${searchTerms.slice(0, 80)}"`, momai)
 
@@ -4320,13 +4425,35 @@ module.exports = {
           : `Encontrados ${scored.length} resultados para "${rawQuery}". Abra o melhor com open_local_item (prefira Programa/Atalho com maior score) e continue a tarefa com desktop_snapshot. So pergunte ao usuario qual abrir se dois candidatos forem igualmente provaveis E a tarefa for SOMENTE abrir, sem proximos passos.`,
       }),
     }
-  },
+    }
+
+    return {
+      tool: typeof toolName === 'string' && toolName ? toolName : 'unknown',
+      instruction: `Unknown tool "${String(toolName || '')}". Use one of the exposed MomAI Desktop tools.`,
+    }
+}
+
+function execute(input) {
+  const toolName = input && input.toolName
+  if (CONTROL_TOOL_NAMES.has(toolName)) return executeTool(input || {})
+  const run = executeTail.then(() => executeTool(input || {}), () => executeTool(input || {}))
+  executeTail = run.then(() => undefined, () => undefined)
+  return run
+}
+
+module.exports = {
+  tools: TOOLS,
+  execute,
 }
 
 /* Funções puras exportadas apenas para testes unitários (sem I/O).
    O host lê apenas `.tools` e `.execute`; este campo é aditivo e não
    altera o comportamento de runtime. */
 module.exports.__internals = {
+  setUiaProvider(provider) {
+    uiaProvider = provider || defaultUiaProvider
+  },
+  handleDesktopTool,
   normalizeAccents,
   buildVocabulary,
   filterQueryWords,

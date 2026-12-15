@@ -134,15 +134,23 @@ describe('manifest contract', () => {
     }
   })
 
-  it('declares routes only against published tools', () => {
+  it('declares routes against published tools or explicit hidden page hooks', () => {
     const toolNames = new Set(manifest.tools.map((tool) => tool.name))
+    // Hidden page route tools are intentionally absent from the model-facing
+    // tool list; the runtime rejects model/chat calls for them.
+    const hiddenRouteTools = new Set(['desktop_page_settings'])
     const paths = new Set<string>()
     for (const route of manifest.routes) {
       expect(route.method).toBe('POST')
       expect(paths.has(route.path), route.path).toBe(false)
       paths.add(route.path)
-      expect(toolNames.has(route.tool), `${route.path} -> ${route.tool}`).toBe(true)
+      const valid = toolNames.has(route.tool) || hiddenRouteTools.has(route.tool)
+      expect(valid, `${route.path} -> ${route.tool}`).toBe(true)
     }
+    expect(toolNames.has('desktop_page_settings')).toBe(false)
+    expect(new Map(manifest.routes.map((route) => [route.path, route.tool])).get('/settings')).toBe(
+      'desktop_page_settings'
+    )
     // /open, /refresh and /rescan have no in-repo consumer but are a
     // published contract (automation actions); removal needs host
     // confirmation — see PACKAGING.md. Pin the current mapping meanwhile.

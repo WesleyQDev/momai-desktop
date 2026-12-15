@@ -55,6 +55,7 @@ describe('buildForegroundRefusal', () => {
     const msg = buildForegroundRefusal('goto', 'https://example.com')
     expect(msg).toContain('allowForeground:true')
     expect(msg).toContain('goto')
+    expect(msg).not.toContain('desktop_act')
   })
 })
 

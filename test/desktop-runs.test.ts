@@ -49,6 +49,21 @@ describe('run store', () => {
     const listed = runs.listRuns(10).map((r) => r.id)
     expect(listed.indexOf(second.id)).toBeLessThan(listed.indexOf(first.id))
   })
+
+  it('keeps terminal states final across done/stopped/error transitions', () => {
+    const stopped = runs.createRun('stop me')
+    expect(runs.finishRun(stopped.id, 'stopped')?.status).toBe('stopped')
+    expect(runs.finishRun(stopped.id, 'done')?.status).toBe('stopped')
+    expect(runs.finishRun(stopped.id, 'error')?.status).toBe('stopped')
+
+    const timedOut = runs.createRun('timeout')
+    expect(runs.finishRun(timedOut.id, 'stopped')?.status).toBe('stopped')
+    expect(runs.latestActiveRun()?.id).not.toBe(timedOut.id)
+
+    const failed = runs.createRun('fail')
+    expect(runs.finishRun(failed.id, 'error')?.status).toBe('error')
+    expect(runs.finishRun(failed.id, 'done')?.status).toBe('error')
+  })
 })
 
 describe('snapshot cache', () => {

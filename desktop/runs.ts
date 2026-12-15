@@ -132,6 +132,9 @@ function appendStep(runId: string, step: any) {
 function finishRun(runId: string, status: string) {
   const run = runs.get(runId)
   if (!run) return null
+  /* Terminal states are final: a late stop/timeout can't rewrite a run that
+     already completed (or turn stopped into done, and vice versa). */
+  if (run.status !== 'active') return run
   run.status = status === 'error' ? 'error' : status === 'stopped' ? 'stopped' : 'done'
   run.updatedAt = nowIso()
   return run

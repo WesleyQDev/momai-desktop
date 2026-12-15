@@ -11,6 +11,12 @@ const runtime = require('../runtime.ts') as {
     name: string
     parameters?: { required?: string[]; properties?: Record<string, { enum?: string[] }> }
   }>
+  execute: (input: {
+    toolName?: string
+    args?: Record<string, unknown>
+    content?: string
+    momai?: unknown
+  }) => Promise<{ tool?: string; instruction?: string }>
 }
 const extensionDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 
@@ -108,6 +114,33 @@ describe('exposed desktop tool surface', () => {
       }
     }
     expect(drift).toEqual([])
+  })
+
+  it('rejects hidden desktop_* tools instead of dispatching them', async () => {
+    const momai = { log: () => {}, sendEvent: async () => {} }
+    const hiddenAct = await runtime.execute({
+      toolName: 'desktop_act',
+      args: { steps: [{ op: 'wait', ms: 1 }] },
+      content: '',
+      momai,
+    })
+    expect(hiddenAct.instruction).toContain('Unknown tool')
+    expect(hiddenAct.instruction).not.toContain('TASK DONE')
+    const hiddenOther = await runtime.execute({
+      toolName: 'desktop_does_not_exist',
+      args: {},
+      content: '',
+      momai,
+    })
+    expect(hiddenOther.instruction).toContain('Unknown tool')
+  })
+
+  it('returns an unknown-tool instruction for typos and missing tool names', async () => {
+    const momai = { log: () => {}, sendEvent: async () => {} }
+    const typo = await runtime.execute({ toolName: 'search_local_itemz', args: { query: 'chrome' }, content: '', momai })
+    expect(typo.instruction).toContain('Unknown tool')
+    const missing = await runtime.execute({ toolName: undefined, args: {}, content: 'chrome', momai })
+    expect(missing.instruction).toContain('Unknown tool')
   })
 })
 

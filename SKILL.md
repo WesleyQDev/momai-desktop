@@ -5,12 +5,12 @@ description: Automação da interface gráfica do Windows: abrir programas/pasta
 
 # MomAI Desktop
 
-A tela vem da árvore de acessibilidade do Windows (UI Automation), em
-texto: `desktop_snapshot` lista botões/campos com nome e ref numerada, sem
-print. Print é arquivo: `desktop_screenshot` salva e devolve caminhos —
-mostre com `desktop_show_image`. Ações (`desktop_click`/`desktop_type`/
-`desktop_press`), `desktop_launch` e `open_local_item` já devolvem a NOVA
-TELA: aja em UM elemento e continue com as refs novas, sem novo snapshot.
+A tela vem da árvore UIA do Windows, em texto: `desktop_snapshot` lista
+botões/campos com ref numerada, sem print. Print é arquivo:
+`desktop_screenshot` salva/devolve caminhos (`desktop_show_image`). Ações
+(`desktop_click`/`desktop_type`/`desktop_press`), `desktop_launch` e
+`open_local_item` já devolvem a NOVA TELA: aja em UM elemento e siga com as
+refs novas, sem novo snapshot.
 
 ## Abertura
 
@@ -25,37 +25,32 @@ TELA: aja em UM elemento e continue com as refs novas, sem novo snapshot.
 ## Automação
 
 - `desktop_snapshot {scope?, objective?, apps?}` — janela da tarefa
-  (padrão) ou `scope:"desktop"`. No início ou se o resultado não trouxe a
-  tela. `apps:["Nome"]` força programa atrás da ativa.
-- `desktop_find {query, role?, snapshotId?}` — nome visível no último
-  snapshot. Só texto.
-- `desktop_click {ref, snapshotId?, allowForeground?}` — padrão em segundo
-  plano preferido.
+  (padrão) ou `scope:"desktop"`. No início ou se faltou tela.
+  `apps:["Nome"]` força programa atrás.
+- `desktop_find {query, role?, snapshotId?}` — busca no último snapshot.
+  Só texto.
+- `desktop_click {ref, snapshotId?, allowForeground?}` — segundo plano
+  preferido.
 - `desktop_type {ref, text, submit?, snapshotId?, allowForeground?}` —
-  digita no campo; `submit:true` dá Enter.
-- `desktop_press {ref, key, snapshotId?, allowForeground?}` — tecla com a
-  ref focada (SendKeys `{ENTER}`/`{TAB}`/`^c`). Conta inteira aqui:
-  `10*5{ENTER}`, sem clicar em dígito.
-- `desktop_describe {question?, screen?, app?}` — detalha tela/janela
-  (área opaca). Exige modelo com visão.
+  digita; `submit:true` dá Enter.
+- `desktop_press {ref, key, snapshotId?, allowForeground?}` — tecla na ref
+  focada (SendKeys `{ENTER}`/`{TAB}`/`^c`); conta inteira: `10*5{ENTER}`.
+- `desktop_describe {question?, screen?, app?}` — detalha tela/janela opaca
+  (exige visão).
 - `desktop_screenshot {scope?, screen?, app?}` — arquivo, sem chat:
   `display` (padrão, tela em uso), `all` ou `"window"`+`app`.
-- `desktop_show_image {paths, title?}` — mostra imagens salvas no chat
-  (até 6 por chamada).
+- `desktop_show_image {paths, title?}` — imagens salvas no chat (até 6).
 - `desktop_get_run {runId?}` — execução/linha do tempo.
 - `desktop_get_frames`/`desktop_list_runs`/`desktop_settings`: só do page;
-  `desktop_settings` é somente leitura (guardrails mudam na página do
-  MomAI Desktop).
+  `desktop_settings` é somente leitura (guardrails na página).
 
 ## Gramática
 
 - "abra o chrome" → launch `{query:"chrome"}`
 - "calculadora, 10*5, feche" → launch → press `10*5{ENTER}` → `%{F4}`
-- "navegador, vá para <endereço>" → launch → type `{submit:true}` na barra
-  de endereços (ou press `^l`)
+- "navegador, vá para <endereço>" → launch → type `{submit:true}` (ou `^l`)
 - "abra Downloads" → search + `open_local_item`
 - "clique em Salvar" → snapshot → find → click
-- "digite meu e-mail" → snapshot → type
 - "o que tem na tela?" → describe; para ver: screenshot → show_image
 - "print" → screenshot (uma tela); "tudo" → `scope:"all"`; "janela X" →
   `scope:"window", app:"X"`
@@ -83,14 +78,13 @@ automação visual: use ferramentas de arquivos, sem abrir janelas.
 
 ## Regras
 
-- A lista de permitidos vale para capturas: `desktop_screenshot`/
-  `desktop_describe` com `scope:"window"` exigem o app alvo permitido;
-  prints de tela exigem o app ativo permitido e incluem janelas visíveis.
+- Permitidos vale para capturas: `desktop_screenshot`/`desktop_describe` com
+  `scope:"window"` exigem app alvo permitido; prints de tela exigem app
+  ativo permitido e mostram janelas visíveis.
 - Só refs do último resultado, mesmo `snapshotId` (~90s).
 - Janela ativa mudou (aviso no snapshot): pare e avise; nunca aja na errada.
-- Primeiro plano recusado pelos guardrails (press, fallback mouse/teclado):
-  peça confirmação e repita com `allowForeground:true` — vale para launch,
-  click, type e press.
+- Primeiro plano recusado (press, fallback mouse/teclado): peça confirmação
+  e repita com `allowForeground:true` — vale para launch, click, type e press.
 - App fora dos permitidos: oriente liberar no page do MomAI Desktop.
 - Só Windows; outro sistema: explique o limite, sem chutar coordenadas.
 - GUI só para controlar janelas/programas/tela — não para verificar arquivos.
