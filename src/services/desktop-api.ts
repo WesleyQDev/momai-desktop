@@ -36,6 +36,8 @@ export interface DesktopSettings {
   maxSteps: number
   maxRunMinutes: number
   safeStop: boolean
+  backgroundOnly: boolean
+  askBeforeForeground: boolean
 }
 
 export interface ReplayFrame {
@@ -229,6 +231,8 @@ function parseSettings(value: unknown): DesktopSettings {
     maxSteps: asFiniteNumber(record.maxSteps, 50),
     maxRunMinutes: asFiniteNumber(record.maxRunMinutes, 10),
     safeStop: record.safeStop !== false,
+    backgroundOnly: record.backgroundOnly === true,
+    askBeforeForeground: record.askBeforeForeground !== false,
   }
 }
 

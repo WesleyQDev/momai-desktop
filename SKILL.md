@@ -40,9 +40,12 @@ TELA: aja em UM elemento e continue com as refs novas, sem novo snapshot.
   (área opaca). Exige modelo com visão.
 - `desktop_screenshot {scope?, screen?, app?}` — arquivo, sem chat:
   `display` (padrão, tela em uso), `all` ou `"window"`+`app`.
-- `desktop_show_image {paths, title?}` — mostra imagens salvas no chat.
+- `desktop_show_image {paths, title?}` — mostra imagens salvas no chat
+  (até 6 por chamada).
 - `desktop_get_run {runId?}` — execução/linha do tempo.
-- `desktop_get_frames`/`desktop_list_runs`/`desktop_settings`: só do page.
+- `desktop_get_frames`/`desktop_list_runs`/`desktop_settings`: só do page;
+  `desktop_settings` é somente leitura (guardrails mudam na página do
+  MomAI Desktop).
 
 ## Gramática
 
@@ -80,6 +83,9 @@ automação visual: use ferramentas de arquivos, sem abrir janelas.
 
 ## Regras
 
+- A lista de permitidos vale para capturas: `desktop_screenshot`/
+  `desktop_describe` com `scope:"window"` exigem o app alvo permitido;
+  prints de tela exigem o app ativo permitido e incluem janelas visíveis.
 - Só refs do último resultado, mesmo `snapshotId` (~90s).
 - Janela ativa mudou (aviso no snapshot): pare e avise; nunca aja na errada.
 - Primeiro plano recusado pelos guardrails (press, fallback mouse/teclado):

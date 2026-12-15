@@ -199,7 +199,7 @@
     {
       "method": "POST",
       "path": "/settings",
-      "tool": "desktop_settings"
+      "tool": "desktop_page_settings"
     }
   ],
   "tools": [
@@ -461,49 +461,17 @@
     },
     {
       "name": "desktop_settings",
-      "description": "Reads or updates MomAI Desktop guardrails (allowed apps, limits, replay, safe-stop, background mode). Call with no arguments to read.",
+      "description": "Reads MomAI Desktop guardrails (allowed apps, limits, replay, safe-stop, background-only mode and foreground approval). Read-only for the assistant: the user changes settings on the MomAI Desktop page.",
       "parameters": {
         "type": "object",
-        "properties": {
-          "allowedApps": {
-            "type": "array",
-            "description": "Process names allowed for automation (empty allows all)",
-            "items": {
-              "type": "string"
-            }
-          },
-          "recordVisuals": {
-            "type": "boolean",
-            "description": "Save one screenshot per step for the replay (default true)"
-          },
-          "maxSteps": {
-            "type": "number",
-            "description": "Max action steps per batched desktop run (default 50)"
-          },
-          "maxRunMinutes": {
-            "type": "number",
-            "description": "Max minutes per run before it stops itself, 0 disables (default 10)"
-          },
-          "safeStop": {
-            "type": "boolean",
-            "description": "Stop the run when the foreground app changes unexpectedly (default true)"
-          },
-          "backgroundOnly": {
-            "type": "boolean",
-            "description": "Never take over mouse or keyboard; only background patterns and direct launches (default false)"
-          },
-          "askBeforeForeground": {
-            "type": "boolean",
-            "description": "Ask for explicit consent before any foreground takeover (default false)"
-          }
-        }
+        "properties": {}
       }
     },
     {
       "name": "desktop_describe",
       "target": "client",
       "clientType": "desktop",
-      "description": "Looks at a screen or a program window and describes it in detail, or answers a question about what is visible. Use when the user asks what is on screen, or to orient in a tricky opaque area (canvas, custom UI). Nothing is written to disk. Needs a vision-capable model; otherwise explains the limit.",
+      "description": "Looks at a screen or a program window and describes it in detail, or answers a question about what is visible. Use when the user asks what is on screen, or to orient in a tricky opaque area (canvas, custom UI). Nothing is written to disk. Needs a vision-capable model; otherwise explains the limit. Respects the allowed apps list: window captures require the target app to be allowed; screen captures require the active app to be allowed and include every visible window.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -526,7 +494,7 @@
       "name": "desktop_screenshot",
       "target": "client",
       "clientType": "desktop",
-      "description": "Print/screenshot of the computer SCREEN: saves a JPEG file on disk, nothing appears in chat. A plain print is scope:\"display\" (ONE screen — the one in use; screen picks another monitor); use \"all\" only when the user asks for every monitor, or \"window\" with app for one program window (works behind the foreground). Returns the absolute file path(s): show them with desktop_show_image, or pass a path to a tool that accepts a file (e-mail attachment, documents).",
+      "description": "Print/screenshot of the computer SCREEN: saves a JPEG file on disk, nothing appears in chat. A plain print is scope:\"display\" (ONE screen — the one in use; screen picks another monitor); use \"all\" only when the user asks for every monitor, or \"window\" with app for one program window (works behind the foreground). Returns the absolute file path(s): show them with desktop_show_image, or pass a path to a tool that accepts a file (e-mail attachment, documents). Respects the allowed apps list: window captures require the target app to be allowed; screen captures require the active app to be allowed and include every visible window.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -554,7 +522,7 @@
       "name": "desktop_show_image",
       "target": "client",
       "clientType": "desktop",
-      "description": "Shows captured screenshots/prints to the USER as image cards in chat. Use when the user wants to SEE a print: take it first with desktop_screenshot and pass the returned path(s) here. Accepts absolute paths (any image on this computer) or a file name inside the captures folder.",
+      "description": "Shows captured screenshots/prints to the USER as image cards in chat. Use when the user wants to SEE a print: take it first with desktop_screenshot and pass the returned path(s) here. Accepts image files (.png, .jpg, .jpeg, .webp, .gif, .bmp) as absolute paths or file names inside the captures folder; at most 6 images per call and extra paths are reported as dropped.",
       "parameters": {
         "type": "object",
         "required": [
@@ -563,7 +531,7 @@
         "properties": {
           "paths": {
             "type": "array",
-            "description": "Image file paths to show (paths returned by desktop_screenshot, or any image file)",
+            "description": "Image file paths to show (paths returned by desktop_screenshot, or any image file; max 6 per call)",
             "items": {
               "type": "string"
             }

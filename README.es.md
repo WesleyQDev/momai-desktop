@@ -24,7 +24,7 @@ MomAI Desktop deja que el asistente abra programas, carpetas y archivos en tu co
 
 ## Privacidad
 
-La extensión solo actúa cuando se lo pides. Las capturas, las imágenes del replay y las preferencias quedan en tu computador, y las capturas antiguas se borran con el tiempo. Cuando pides una descripción de la pantalla, la imagen va al modelo de visión activo en MomAI y vuelve como texto. Los permisos de tu cuenta de usuario siguen valiendo.
+La extensión solo actúa cuando se lo pides. Las capturas, las imágenes del replay y las preferencias quedan en tu computador, y las capturas antiguas se borran con el tiempo. Las capturas de ventana respetan la lista de programas permitidos; las capturas de pantalla exigen que la app activa esté permitida e incluyen todas las ventanas visibles. Cuando pides una descripción de la pantalla, la imagen va al modelo de visión activo en MomAI y vuelve como texto. Los permisos de tu cuenta de usuario siguen valiendo.
 
 ## Permisos
 

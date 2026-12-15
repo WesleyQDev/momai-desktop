@@ -1899,9 +1899,79 @@ function resolveCaptureScope(scope, hasApp) {
   return hasApp ? 'window' : 'display'
 }
 
-/* Pure: resolves a path the model passed to show/describe an image. Absolute
-   paths are used as-is; anything else is treated as a bare file name inside
-   the captures folder, so a name from desktop_screenshot is enough. */
+/* Pure: sanitized 0-based display index for capture/describe calls.
+   Omitted/null/empty or unusable values map to null (omit the screen option
+   so the provider uses its foreground-aware default instead of raw input). */
+function sanitizeScreenIndex(value) {
+  if (value === undefined || value === null || value === '') return null
+  const n = Math.trunc(Number(value))
+  if (!Number.isFinite(n) || n < 0) return null
+  return n
+}
+
+function hasAppAllowlist(settings) {
+  return !!(settings && Array.isArray(settings.allowedApps) && settings.allowedApps.some((app) => String(app || '').trim()))
+}
+
+/* Pure allowlist decision for describe/screenshot captures.
+   - Window targets are checked against the app allowlist before capture.
+   - Display/all captures are only allowed when the foreground app is in the
+     allowlist (fail closed when the active app cannot be verified), and the
+     result carries a warning that screen captures include every visible
+     window. An empty allowlist keeps the existing unrestricted behavior. */
+function captureAllowlistDecision(settings, input) {
+  const src = input && typeof input === 'object' ? input : {}
+  if (!hasAppAllowlist(settings)) return { allowed: true, warning: '' }
+  const scope = String(src.scope || 'window').toLowerCase()
+  if (scope === 'window') {
+    const app = String(src.app || '').trim()
+    if (!app) {
+      return {
+        allowed: false,
+        error: 'Window capture needs an app name so it can be checked against the allowed list.',
+      }
+    }
+    if (desktopRuns.isAppAllowed(settings, app)) return { allowed: true, warning: '' }
+    return {
+      allowed: false,
+      error: `App "${app}" is not in the allowed list. Ask the user to allow it on the MomAI Desktop page.`,
+    }
+  }
+  const activeApp = String(src.activeApp || '').trim()
+  if (!activeApp) {
+    return {
+      allowed: false,
+      error: 'Screen captures are restricted by the allowed list, but the active app could not be verified. Use scope:"window" with an allowed app, or ask the user to check Allowed programs on the MomAI Desktop page.',
+    }
+  }
+  if (!desktopRuns.isAppAllowed(settings, activeApp)) {
+    return {
+      allowed: false,
+      error: `The active app "${activeApp}" is not in the allowed list, and a screen capture would include it. Use scope:"window" with an allowed app, or ask the user to allow it on the MomAI Desktop page.`,
+    }
+  }
+  return {
+    allowed: true,
+    warning: 'Screen captures include every visible window on the display, not only allowed apps.',
+  }
+}
+
+async function detectActiveAppName() {
+  try {
+    const dump = await uiaProvider.dumpTree('active')
+    if (dump && dump.ok === true) return String(dump.appName || '').trim()
+  } catch {
+    /* best effort */
+  }
+  return ''
+}
+
+/* Pure: resolves a path the model passed to show/describe an image.
+   Captures are shown by bare name inside the captures folder. Absolute paths
+   are accepted for any image file (documented product behavior: prints and
+   other images can be attached from elsewhere); the extension allowlist
+   (IMAGE_FILE_RE), regular-file check and size caps in readCaptureDataUrl
+   are enforced so non-image or oversized files are rejected. */
 function resolveImagePath(value, baseDir) {
   const raw = String(value || '').trim().replace(/^"(.*)"$/, '$1')
   if (!raw) return { ok: false, error: 'Empty image path' }
@@ -1917,11 +1987,12 @@ function resolveImagePath(value, baseDir) {
   return { ok: true, path: resolved }
 }
 
-/* Reads one image file for the chat card. Oversized JPEGs are downscaled to
-   the card policy; other formats are embedded as-is within the size cap. */
-function readCaptureDataUrl(fullPath) {
+/* Reads one image file for the chat card asynchronously (no blocking sync IO
+   in the worker). Oversized JPEGs are downscaled to the card policy; other
+   formats are embedded as-is within the size cap. */
+async function readCaptureDataUrl(fullPath) {
   try {
-    const stat = fs.statSync(fullPath)
+    const stat = await fs.promises.stat(fullPath)
     if (!stat.isFile()) return { ok: false, error: 'not a file' }
     if (stat.size > MAX_CAPTURE_FILE_BYTES) {
       const mb = Math.round((stat.size / 1024 / 1024) * 10) / 10
@@ -1930,7 +2001,7 @@ function readCaptureDataUrl(fullPath) {
     const extension = path.extname(fullPath).toLowerCase()
     const mime = IMAGE_MIME_TYPES[extension] || 'image/jpeg'
     const isJpeg = extension === '.jpg' || extension === '.jpeg'
-    let bytes = fs.readFileSync(fullPath)
+    let bytes = await fs.promises.readFile(fullPath)
     if (isJpeg && stat.size > MAX_THUMB_BYTES) {
       const small = uiaProvider.downscaleJpegToLimit(bytes, CAPTURE_SHOW_MAX_WIDTH, CAPTURE_SHOW_JPEG_QUALITY)
       if (small) bytes = small
@@ -1974,7 +2045,18 @@ async function findCaptureWindow(app) {
   }
 }
 
-async function handleDesktopTool({ toolName, args, content, momai }) {
+/* A model/chat call always carries a threadId (or prompt context); the page
+   route calls the hidden settings route tool with only a client id. */
+function isModelToolCall(threadId, context) {
+  if (typeof threadId === 'string' && threadId.trim()) return true
+  const ctx = context && typeof context === 'object' && !Array.isArray(context) ? context : {}
+  if (typeof ctx.threadId === 'string' && ctx.threadId.trim()) return true
+  if (typeof ctx.prompt === 'string' && ctx.prompt.trim()) return true
+  if (ctx.youtubeAutoplay !== undefined) return true
+  return false
+}
+
+async function handleDesktopTool({ toolName, args, content, momai, threadId, context }) {
   const params = args && typeof args === 'object' ? args : {}
 
   /* ── desktop_turn_card: host-only card for manifest.chatHooks.onTurnEnd.
@@ -2086,20 +2168,68 @@ async function handleDesktopTool({ toolName, args, content, momai }) {
     }
   }
 
+  /* Model-facing settings are strictly read-only: the assistant can never
+     loosen its own guardrails. Users change them on the MomAI Desktop page,
+     whose host route invokes the hidden page tool below. */
   if (toolName === 'desktop_settings') {
-    const hasPatch = params.allowedApps !== undefined
-      || params.recordVisuals !== undefined
-      || params.maxSteps !== undefined
-      || params.maxRunMinutes !== undefined
-      || params.safeStop !== undefined
-      || params.backgroundOnly !== undefined
-      || params.askBeforeForeground !== undefined
-    const settings = hasPatch
-      ? await desktopRuns.saveSettings(momai, params)
-      : await desktopRuns.loadSettings(momai)
+    const settings = await desktopRuns.loadSettings(momai)
+    if (desktopRuns.hasSettingsPatch(params)) {
+      return {
+        tool: toolName,
+        instruction: JSON.stringify({
+          ok: false,
+          error: 'settings_read_only',
+          message: 'Desktop settings are read-only for the assistant. Ask the user to change them on the MomAI Desktop page.',
+          settings,
+        }),
+      }
+    }
     return {
       tool: toolName,
       instruction: JSON.stringify({ settings }),
+    }
+  }
+
+  /* Hidden page/host route tool (manifest routes /settings). Not exposed in
+     `tools`; refuses calls that originate from the model/chat thread. */
+  if (toolName === 'desktop_page_settings') {
+    if (isModelToolCall(threadId, context)) {
+      return {
+        tool: toolName,
+        instruction: JSON.stringify({
+          ok: false,
+          error: 'settings_page_only',
+          message: 'Desktop settings can only be changed from the MomAI Desktop page.',
+        }),
+      }
+    }
+    if (desktopRuns.hasSettingsPatch(params)) {
+      try {
+        const settings = await desktopRuns.saveSettings(momai, params)
+        return { tool: toolName, instruction: JSON.stringify({ ok: true, settings }) }
+      } catch (err) {
+        return {
+          tool: toolName,
+          instruction: JSON.stringify({
+            ok: false,
+            error: 'settings_save_failed',
+            message: err && err.message ? err.message : String(err),
+          }),
+        }
+      }
+    }
+    try {
+      const settings = await desktopRuns.loadSettingsStrict(momai)
+      return { tool: toolName, instruction: JSON.stringify({ ok: true, settings }) }
+    } catch (err) {
+      return {
+        tool: toolName,
+        instruction: JSON.stringify({
+          ok: false,
+          error: 'settings_load_failed',
+          message: err && err.message ? err.message : String(err),
+        }),
+      }
     }
   }
 
@@ -2189,7 +2319,7 @@ async function handleDesktopTool({ toolName, args, content, momai }) {
     } catch {
       /* fall through to the legacy path below */
     }
-    if (shouldBlockForeground(launchSettings, params.allowForeground)) {
+    if (isInherentlyForegroundOp('winsearch') && shouldBlockForeground(launchSettings, params.allowForeground)) {
       return { tool: toolName, instruction: `${buildForegroundConsentMessage(query, `launch "${query}"`)} — call desktop_launch again with allowForeground:true after user confirms.` }
     }
     let result
@@ -2258,8 +2388,10 @@ async function handleDesktopTool({ toolName, args, content, momai }) {
     }
     const question = String(params.question || '').trim()
     const app = String(params.app || '').trim()
+    const describeSettings = await desktopRuns.loadSettings(momai)
     let shot = null
     let label = ''
+    let captureWarning = ''
     if (app) {
       const target = await findCaptureWindow(app)
       if (!target) {
@@ -2268,10 +2400,23 @@ async function handleDesktopTool({ toolName, args, content, momai }) {
           instruction: `No open window matches "${app}". Check the program name, or open it first with desktop_launch.`,
         }
       }
+      const decision = captureAllowlistDecision(describeSettings, {
+        scope: 'window',
+        app: target.app || app,
+      })
+      if (!decision.allowed) return { tool: toolName, instruction: decision.error }
       label = stepContext(target.app, target.title) || app
       shot = await uiaProvider.captureWindowDataUrl(target.hwnd)
     } else {
-      shot = await uiaProvider.captureDisplayDataUrl(params.screen, { preferForeground: true })
+      const activeApp = hasAppAllowlist(describeSettings) ? await detectActiveAppName() : ''
+      const decision = captureAllowlistDecision(describeSettings, { scope: 'display', activeApp })
+      if (!decision.allowed) return { tool: toolName, instruction: decision.error }
+      captureWarning = decision.warning || ''
+      const screenIndex = sanitizeScreenIndex(params.screen)
+      shot = await uiaProvider.captureDisplayDataUrl(
+        screenIndex === null ? undefined : screenIndex,
+        { preferForeground: true }
+      )
       if (shot.ok === true && typeof shot.display === 'number') {
         label = t('displayLabel', shot.display + 1)
       }
@@ -2286,7 +2431,7 @@ async function handleDesktopTool({ toolName, args, content, momai }) {
     if (res.ok) {
       return {
         tool: toolName,
-        instruction: `Screen (${label || 'unknown'}):\n${res.text}`,
+        instruction: `Screen (${label || 'unknown'}):\n${res.text}${captureWarning ? `\nNote: ${captureWarning}` : ''}`,
       }
     }
     if (res.unavailable) {
@@ -2315,6 +2460,8 @@ async function handleDesktopTool({ toolName, args, content, momai }) {
     }
     const saved = []
     const failed = []
+    const captureSettings = await desktopRuns.loadSettings(momai)
+    let captureWarning = ''
     try {
       await fs.promises.mkdir(base, { recursive: true })
       pruneCaptures()
@@ -2333,6 +2480,11 @@ async function handleDesktopTool({ toolName, args, content, momai }) {
             instruction: `No open window matches "${app}". Open the program first (desktop_launch) or check the name.`,
           }
         }
+        const decision = captureAllowlistDecision(captureSettings, {
+          scope: 'window',
+          app: target.app || app,
+        })
+        if (!decision.allowed) return { tool: toolName, instruction: decision.error }
         const label = stepContext(target.app, target.title) || app
         const file = captureFileName(new Date(), 'win', nextCaptureToken())
         const res = await uiaProvider.captureWindowToFile(
@@ -2346,6 +2498,10 @@ async function handleDesktopTool({ toolName, args, content, momai }) {
           failed.push({ label, error: String(res.error || 'capture failed') })
         }
       } else if (scope === 'all') {
+        const activeApp = hasAppAllowlist(captureSettings) ? await detectActiveAppName() : ''
+        const decision = captureAllowlistDecision(captureSettings, { scope: 'all', activeApp })
+        if (!decision.allowed) return { tool: toolName, instruction: decision.error }
+        captureWarning = decision.warning || ''
         const displays = await uiaProvider.listDisplays()
         if (displays.length === 0) {
           const file = captureFileName(new Date(), 'd1', nextCaptureToken())
@@ -2366,11 +2522,15 @@ async function handleDesktopTool({ toolName, args, content, momai }) {
           }
         }
       } else {
-        const requested = Math.trunc(Number(params.screen))
-        const index = Number.isFinite(requested) && requested >= 0 ? requested : 0
+        const activeApp = hasAppAllowlist(captureSettings) ? await detectActiveAppName() : ''
+        const decision = captureAllowlistDecision(captureSettings, { scope: 'display', activeApp })
+        if (!decision.allowed) return { tool: toolName, instruction: decision.error }
+        captureWarning = decision.warning || ''
+        const screenIndex = sanitizeScreenIndex(params.screen)
+        const index = screenIndex === null ? 0 : screenIndex
         const file = captureFileName(new Date(), `d${index + 1}`, nextCaptureToken())
         const res = await uiaProvider.captureDisplayToFile(path.join(base, file), {
-          screen: params.screen,
+          ...(screenIndex === null ? {} : { screen: screenIndex }),
           preferForeground: true,
           ...CAPTURE_POLICY,
         })
@@ -2394,6 +2554,7 @@ async function handleDesktopTool({ toolName, args, content, momai }) {
           ok: false,
           error: (failed[0] && failed[0].error) || 'capture failed',
           failed,
+          ...(captureWarning ? { warning: captureWarning } : {}),
         }),
       }
     }
@@ -2409,6 +2570,7 @@ async function handleDesktopTool({ toolName, args, content, momai }) {
           display: item.display,
         })),
         failed,
+        ...(captureWarning ? { warning: captureWarning } : {}),
         hint: 'Images are saved on disk. Show them to the user with desktop_show_image, or pass a path to another tool that accepts a file (e-mail attachments, documents, media).',
       }),
     }
@@ -2430,23 +2592,33 @@ async function handleDesktopTool({ toolName, args, content, momai }) {
     const base = capturesBaseDir()
     const shown = []
     const missing = []
+    const dropped = rawPaths.slice(MAX_SHOW_IMAGES).map((raw) => String(raw))
     for (const raw of rawPaths.slice(0, MAX_SHOW_IMAGES)) {
       const resolved = resolveImagePath(raw, base)
       if (resolved.ok !== true) {
         missing.push({ path: String(raw), error: resolved.error })
         continue
       }
-      const image = readCaptureDataUrl(resolved.path)
+      const image = await readCaptureDataUrl(resolved.path)
       if (image.ok !== true) {
         missing.push({ path: resolved.path, error: image.error })
         continue
       }
       shown.push({ path: resolved.path, label: path.basename(resolved.path), dataUrl: image.dataUrl })
     }
+    const truncation = {
+      dropped,
+      truncated: dropped.length > 0,
+    }
     if (shown.length === 0) {
       return {
         tool: toolName,
-        instruction: JSON.stringify({ ok: false, error: 'No image could be shown.', missing }),
+        instruction: JSON.stringify({
+          ok: false,
+          error: 'No image could be shown.',
+          missing,
+          ...truncation,
+        }),
       }
     }
     return {
@@ -2459,6 +2631,7 @@ async function handleDesktopTool({ toolName, args, content, momai }) {
         ok: true,
         shown: shown.map((item) => item.path),
         missing,
+        ...truncation,
       }),
     }
   }
@@ -2699,13 +2872,14 @@ async function handleDesktopTool({ toolName, args, content, momai }) {
        touching input; pattern-first steps run and are judged by the
        delivery they report. A run that never attempted anything records
        no loop-guard history, so retrying it with consent is never blocked. */
+    const foregroundBlocked = () => shouldBlockForeground(actSettings, actAllowForeground)
     const refuseForegroundStep = (opName, targetName) => {
       desktopRuns.appendStep(run.id, { kind: 'error', label: `${opName} "${targetName}" refused: foreground not allowed` })
       outcomes.push(`${opName} "${targetName}": REFUSED (${buildForegroundRefusal(opName, targetName)})`)
       aborted = true
     }
     const refuseIfEscalated = (opName, targetName, res) => {
-      if (requiresForegroundEscalation(res) && shouldBlockForeground(actSettings, actAllowForeground)) {
+      if (requiresForegroundEscalation(res) && foregroundBlocked()) {
         refuseForegroundStep(opName, targetName)
         return true
       }
@@ -2782,7 +2956,7 @@ async function handleDesktopTool({ toolName, args, content, momai }) {
           /* fall through to the keystroke path below */
         }
         if (!launched) {
-          if (shouldBlockForeground(actSettings, actAllowForeground)) {
+          if (isInherentlyForegroundOp('winsearch') && foregroundBlocked()) {
             refuseForegroundStep('launch', query)
             continue
           }
@@ -2915,7 +3089,7 @@ async function handleDesktopTool({ toolName, args, content, momai }) {
         if (refuseIfAppNotAllowed()) continue
         /* press is SendKeys by definition (no background pattern exists),
            so it is refused before touching input when consent is missing. */
-        if (op === 'press' && shouldBlockForeground(actSettings, actAllowForeground)) {
+        if (isInherentlyForegroundOp(op) && op === 'press' && foregroundBlocked()) {
           refuseForegroundStep(op, effName || effRole)
           continue
         }
@@ -2947,13 +3121,13 @@ async function handleDesktopTool({ toolName, args, content, momai }) {
           /* The script stayed background-only per the guardrails: surface
              the consent request instead of a plain failure. */
           if (/background_unavailable/i.test(String((res && res.error) || ''))
-            && shouldBlockForeground(actSettings, actAllowForeground)) {
+            && foregroundBlocked()) {
             refuseForegroundStep(op, effName || effRole)
             continue
           }
           const fallbackKey = autoPressFallbackKey(op, effName)
           if (op === 'click' && fallbackKey) {
-            if (shouldBlockForeground(actSettings, actAllowForeground)) {
+            if (isInherentlyForegroundOp('press') && foregroundBlocked()) {
               refuseForegroundStep('press', effName)
               continue
             }
@@ -3023,7 +3197,7 @@ async function handleDesktopTool({ toolName, args, content, momai }) {
             outcomes.push('close: FAILED (no target on screen)')
             aborted = true
           } else {
-            if (shouldBlockForeground(actSettings, actAllowForeground)) {
+            if (isInherentlyForegroundOp('press') && foregroundBlocked()) {
               refuseForegroundStep(op, run.snapshotApp || run.snapshotTitle || picked.name || '')
               continue
             }
@@ -3060,7 +3234,7 @@ async function handleDesktopTool({ toolName, args, content, momai }) {
            window handle below steers the keys to the bound window even when
            the user clicked elsewhere; the app check stays as a backstop. */
         if (refuseIfAppNotAllowed()) continue
-        if (shouldBlockForeground(actSettings, actAllowForeground)) {
+        if (isInherentlyForegroundOp('goto') && foregroundBlocked()) {
           refuseForegroundStep('goto', checked.url)
           continue
         }
@@ -3717,11 +3891,7 @@ function isForegroundConsent(value) {
 }
 
 function shouldBlockForeground(settings, explicitConsent) {
-  const consent = isForegroundConsent(explicitConsent)
-  if (settings && settings.backgroundOnly === true) return !consent
-  if (settings && settings.askBeforeForeground === true) return !consent
-  if (settings && settings.askBeforeForeground === undefined) return !consent
-  return false
+  return desktopRuns.shouldBlockForegroundPolicy(settings, explicitConsent)
 }
 
 /* Foreground policy for the batched paths (desktop_act, desktop_launch):
@@ -3946,25 +4116,17 @@ module.exports = {
     },
     {
       name: 'desktop_settings',
-      description: 'Reads or updates MomAI Desktop guardrails (allowed apps, limits, replay, safe-stop, background mode). Call with no arguments to read.',
+      description: 'Reads MomAI Desktop guardrails (allowed apps, limits, replay, safe-stop, background-only mode and foreground approval). Read-only for the assistant: the user changes settings on the MomAI Desktop page.',
       parameters: {
         type: 'object',
-        properties: {
-          allowedApps: { type: 'array', description: 'Process names allowed for automation (empty allows all)', items: { type: 'string' } },
-          recordVisuals: { type: 'boolean', description: 'Save one screenshot per step for the replay (default true)' },
-          maxSteps: { type: 'number', description: 'Max action steps per batched desktop run (default 50)' },
-          maxRunMinutes: { type: 'number', description: 'Max minutes per run before it stops itself, 0 disables (default 10)' },
-          safeStop: { type: 'boolean', description: 'Stop the run when the foreground app changes unexpectedly (default true)' },
-          backgroundOnly: { type: 'boolean', description: 'Never take over mouse or keyboard; only background patterns and direct launches (default false)' },
-          askBeforeForeground: { type: 'boolean', description: 'Ask for explicit consent before any foreground takeover (default false)' },
-        },
+        properties: {},
       },
     },
     {
       name: 'desktop_describe',
       target: 'client',
       clientType: 'desktop',
-      description: 'Looks at a screen or a program window and describes it in detail, or answers a question about what is visible. Use when the user asks what is on screen, or to orient in a tricky opaque area (canvas, custom UI). Nothing is written to disk. Needs a vision-capable model; otherwise explains the limit.',
+      description: 'Looks at a screen or a program window and describes it in detail, or answers a question about what is visible. Use when the user asks what is on screen, or to orient in a tricky opaque area (canvas, custom UI). Nothing is written to disk. Needs a vision-capable model; otherwise explains the limit. Respects the allowed apps list: window captures require the target app to be allowed; screen captures require the active app to be allowed and include every visible window.',
       parameters: {
         type: 'object',
         properties: {
@@ -3978,7 +4140,7 @@ module.exports = {
       name: 'desktop_screenshot',
       target: 'client',
       clientType: 'desktop',
-      description: 'Print/screenshot of the computer SCREEN: saves a JPEG file on disk, nothing appears in chat. A plain print is scope:"display" (ONE screen — the one in use; screen picks another monitor); use "all" only when the user asks for every monitor, or "window" with app for one program window (works behind the foreground). Returns the absolute file path(s): show them with desktop_show_image, or pass a path to a tool that accepts a file (e-mail attachment, documents).',
+      description: 'Print/screenshot of the computer SCREEN: saves a JPEG file on disk, nothing appears in chat. A plain print is scope:"display" (ONE screen — the one in use; screen picks another monitor); use "all" only when the user asks for every monitor, or "window" with app for one program window (works behind the foreground). Returns the absolute file path(s): show them with desktop_show_image, or pass a path to a tool that accepts a file (e-mail attachment, documents). Respects the allowed apps list: window captures require the target app to be allowed; screen captures require the active app to be allowed and include every visible window.',
       parameters: {
         type: 'object',
         properties: {
@@ -3992,25 +4154,25 @@ module.exports = {
       name: 'desktop_show_image',
       target: 'client',
       clientType: 'desktop',
-      description: 'Shows captured screenshots/prints to the USER as image cards in chat. Use when the user wants to SEE a print: take it first with desktop_screenshot and pass the returned path(s) here. Accepts absolute paths (any image on this computer) or a file name inside the captures folder.',
+      description: 'Shows captured screenshots/prints to the USER as image cards in chat. Use when the user wants to SEE a print: take it first with desktop_screenshot and pass the returned path(s) here. Accepts image files (.png, .jpg, .jpeg, .webp, .gif, .bmp) as absolute paths or file names inside the captures folder; at most 6 images per call and extra paths are reported as dropped.',
       parameters: {
         type: 'object',
         required: ['paths'],
         properties: {
-          paths: { type: 'array', items: { type: 'string' }, description: 'Image file paths to show (paths returned by desktop_screenshot, or any image file)' },
+          paths: { type: 'array', items: { type: 'string' }, description: 'Image file paths to show (paths returned by desktop_screenshot, or any image file; max 6 per call)' },
           title: { type: 'string', description: 'Optional card title' },
         },
       },
     },
   ],
 
-  async execute({ content, args, toolName, momai }) {
+  async execute({ content, args, toolName, momai, threadId, context }) {
     const text = String(content || '').trim()
     await debugLog(`execute called: toolName=${toolName}, text="${text.slice(0, 80)}"`, momai)
 
     /* ── desktop_* (computer use via accessibility tree) ── */
     if (typeof toolName === 'string' && toolName.startsWith('desktop_')) {
-      return await handleDesktopTool({ toolName, args, content, momai })
+      return await handleDesktopTool({ toolName, args, content, momai, threadId, context })
     }
 
     /* ── open_local_item ── */
@@ -4240,6 +4402,10 @@ module.exports.__internals = {
   captureFileName,
   selectCapturesToPrune,
   resolveCaptureScope,
+  sanitizeScreenIndex,
+  hasAppAllowlist,
+  captureAllowlistDecision,
+  isModelToolCall,
   resolveImagePath,
   buildImageCardPayload,
 }
