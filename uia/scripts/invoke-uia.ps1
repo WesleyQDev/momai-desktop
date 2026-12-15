@@ -1,15 +1,19 @@
 #Requires -Version 5.1
 <#
   Locates a UIA element and performs one action, in a single session.
-  Modes (via -PayloadJson):
-    path mode: { path, action, text, key, rect?, name?, app? }
+  Modes (via -PayloadJson or UTF-8 JSON on stdin):
+    path mode: { path, action, text, key, rect?, name?, app?, hwnd? }
     find mode: { findName, findRole?, action, text?, submit?, key?, hwnd?, app? }
       walks once, acts on the live match immediately (no stale refs),
-      and returns the fresh tree — one process instead of dump+invoke+dump.
+      and returns the fresh tree - one process instead of dump+invoke+dump.
     action: invoke | click | setvalue | sendkeys | press | winsearch | gotourl | focuswindow
-  Flags: returnTree (path mode also returns the fresh tree).
+  Flags: returnTree (path mode also returns the fresh tree), backgroundOnly.
   Output: single compressed JSON line
-    { ok, action, method?, name?, error?, nodes?, windowTitle?, appName?, hwnd?, boundStale? }
+    { ok, action, method?, delivery?, name?, errorCode?, error?, nodes?,
+      windowTitle?, appName?, hwnd?, boundStale?, truncated? }
+  Bound window handles fail closed: when the handle no longer resolves the
+  script returns window_gone/bound_stale instead of searching or acting on
+  the foreground window.
 #>
 param(
   [string]$PayloadJson = ''
@@ -21,71 +25,49 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $PSScriptRoot 'uia-common.ps1')
+Import-MomaiUiaNative
 
-Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-public static class Win32Input {
-  [DllImport("user32.dll")]
-  public static extern bool SetCursorPos(int X, int Y);
-  [DllImport("user32.dll")]
-  public static extern bool GetCursorPos(out POINT lpPoint);
-  [StructLayout(LayoutKind.Sequential)]
-  public struct POINT { public int X; public int Y; }
-  [DllImport("user32.dll")]
-  public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
-  public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
-  public const uint MOUSEEVENTF_LEFTUP = 0x0004;
-  [DllImport("user32.dll")]
-  public static extern bool SetForegroundWindow(IntPtr hWnd);
-  [DllImport("user32.dll")]
-  public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-  [DllImport("user32.dll")]
-  public static extern bool IsIconic(IntPtr hWnd);
-  [DllImport("user32.dll")]
-  public static extern IntPtr GetForegroundWindow();
-  [DllImport("user32.dll")]
-  public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
-  [DllImport("user32.dll")]
-  public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
-  [DllImport("user32.dll")]
-  public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
-  [DllImport("user32.dll")]
-  public static extern bool BringWindowToTop(IntPtr hWnd);
-}
-'@
+$script:boundStale = $false
+$script:bindHwnd = 0
 
-$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
-
-function Get-ControlKey($el) {
-  try {
-    $full = [string]$el.Current.ControlType.ProgrammaticName
-    if ($full -match 'ControlType\.(\w+)') { return $Matches[1] }
-  } catch {}
-  return ''
+function New-UiaFailure {
+  param([string]$Code, [string]$Message, [switch]$BoundStale)
+  $text = [string]$Message
+  if ($text -notmatch ('^' + [regex]::Escape($Code) + ':')) {
+    $text = "${Code}: $Message"
+  }
+  return @{
+    ok         = $false
+    errorCode  = $Code
+    error      = $text
+    boundStale = [bool]$BoundStale
+  }
 }
 
-function Find-Child($parent, $seg) {
+function Find-Child {
+  param($Parent, $Segment)
+  $walker = Get-ControlWalker
   $matches = @()
   try {
-    $child = $walker.GetFirstChild($parent)
+    $child = $walker.GetFirstChild($Parent)
     while ($null -ne $child) {
       $cName = ''
       $cControl = ''
       $cAutoId = ''
       try {
-        $cName = [string]$child.Current.Name
+        $cName = Limit-UiaText ([string]$child.Current.Name) $script:MomaiUiaMaxNameLength
         $cControl = Get-ControlKey $child
-        $cAutoId = [string]$child.Current.AutomationId
+        $cAutoId = Limit-UiaText ([string]$child.Current.AutomationId) $script:MomaiUiaMaxAutomationIdLength
       } catch {}
       $match = $true
-      if ($seg.automationId -and $seg.automationId -ne '') {
-        if ($cAutoId -ne $seg.automationId) { $match = $false }
-      } elseif ($seg.name -and $seg.name -ne '') {
-        if ($cName -ne $seg.name) { $match = $false }
+      if ($Segment.automationId -and $Segment.automationId -ne '') {
+        if ($cAutoId -ne $Segment.automationId) { $match = $false }
+      } elseif ($Segment.name -and $Segment.name -ne '') {
+        if ($cName -ne $Segment.name) { $match = $false }
       }
-      if ($match -and $seg.control -and $seg.control -ne '') {
-        if ($cControl -ne $seg.control) { $match = $false }
+      if ($match -and $Segment.control -and $Segment.control -ne '') {
+        if ($cControl -ne $Segment.control) { $match = $false }
       }
       if ($match) { $matches += $child }
       try { $child = $walker.GetNextSibling($child) } catch { $child = $null }
@@ -93,246 +75,132 @@ function Find-Child($parent, $seg) {
   } catch {}
   if ($matches.Count -eq 0) { return $null }
   $idx = 0
-  try { $idx = [int]$seg.index } catch { $idx = 0 }
+  try { $idx = [int]$Segment.index } catch { $idx = 0 }
   if ($idx -lt 0 -or $idx -ge $matches.Count) { $idx = 0 }
   return $matches[$idx]
 }
 
-function Remove-Diacritics($s) {
-  $norm = [string]$s
-  if (-not $norm) { return '' }
+function Activate-TargetWindow {
+  param($Hwnd)
+  if ($Hwnd -eq [IntPtr]::Zero) { return }
   try {
-    $form = $norm.Normalize([System.Text.NormalizationForm]::FormD)
-    $sb = New-Object System.Text.StringBuilder
-    foreach ($ch in $form.ToCharArray()) {
-      $cat = [System.Globalization.CharUnicodeInfo]::GetUnicodeCategory($ch)
-      if ($cat -ne [System.Globalization.UnicodeCategory]::NonSpacingMark) {
-        [void]$sb.Append($ch)
-      }
-    }
-    return $sb.ToString().ToLowerInvariant()
-  } catch {
-    return $norm.ToLower()
-  }
-}
-
-function Convert-Compact($el, $depth, $path, $maxDepth, $collector) {
-  # Same node shape as dump-uia.ps1 but WITHOUT pattern probing (that cost
-  # stays on the single acted element). Collects @{ node=...; el=... }.
-  if ($script:count -ge $script:maxNodes) { $script:truncated = $true; return }
-  if ($depth -gt $maxDepth) { return }
-  $script:count++
-  $current = $null
-  try { $current = $el.Current } catch { return }
-  $rect = $null
-  try {
-    $r = $current.BoundingRectangle
-    if (-not ([double]::IsInfinity($r.X) -or [double]::IsInfinity($r.Y)) -and
-        $r.Width -gt 0 -and $r.Height -gt 0) {
-      $rect = @{ x = [int]$r.X; y = [int]$r.Y; w = [int]$r.Width; h = [int]$r.Height }
-    }
-  } catch {}
-  $node = @{
-    control      = Get-ControlKey $el
-    controlLocal = [string]$current.LocalizedControlType
-    name         = [string]$current.Name
-    automationId = [string]$current.AutomationId
-    rect         = $rect
-    enabled      = [bool]$current.IsEnabled
-    offscreen    = [bool]$current.IsOffscreen
-    depth        = $depth
-    path         = $path
-    patterns     = @{}
-  }
-  $collector.Add(@{ node = $node; el = $el }) | Out-Null
-  try {
-    $child = $walker.GetFirstChild($el)
-    $indexByKey = @{}
-    while ($null -ne $child -and -not $script:truncated) {
-      $childName = ''
-      $childControl = ''
-      $childAutoId = ''
-      try {
-        $childName = [string]$child.Current.Name
-        $childControl = Get-ControlKey $child
-        $childAutoId = [string]$child.Current.AutomationId
-      } catch {}
-      $key = "$childControl|$childName|$childAutoId"
-      if (-not $indexByKey.ContainsKey($key)) { $indexByKey[$key] = 0 } else { $indexByKey[$key]++ }
-      $seg = @{
-        control      = $childControl
-        name         = $childName
-        automationId = $childAutoId
-        index        = $indexByKey[$key]
-      }
-      Convert-Compact $child ($depth + 1) ($path + @($seg)) $maxDepth $collector
-      try { $child = $walker.GetNextSibling($child) } catch { $child = $null }
-    }
-  } catch {}
-}
-
-function Get-ForegroundRoot {
-  try {
-    $hwnd = [Win32Input]::GetForegroundWindow()
-    if ($hwnd -ne [IntPtr]::Zero) {
-      return [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-    }
-  } catch {}
-  return [System.Windows.Automation.AutomationElement]::RootElement
-}
-
-function Get-WindowInfo($root) {
-  $windowTitle = ''
-  $appName = ''
-  $windowHwnd = 0
-  try {
-    $window = $null
-    try {
-      if ([string]$root.Current.ControlType.ProgrammaticName -match 'ControlType\.Window') {
-        $window = $root
-      }
-    } catch {}
-    if ($null -eq $window) {
-      $cond = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-        [System.Windows.Automation.ControlType]::Window)
-      try {
-        $window = $root.FindFirst(
-          [System.Windows.Automation.TreeScope]::Ancestors, $cond)
-      } catch {}
-    }
-    if ($null -ne $window) {
-      try { $windowTitle = [string]$window.Current.Name } catch {}
-      $windowHwnd = 0
-      try {
-        $h = $window.GetCurrentPropertyValue(
-          [System.Windows.Automation.AutomationElement]::NativeWindowHandleProperty)
-        $windowHwnd = [long]$h
-      } catch {}
-      try {
-        $proc = Get-Process -Id $window.Current.ProcessId -ErrorAction SilentlyContinue
-        if ($null -ne $proc) { $appName = [string]$proc.ProcessName }
-      } catch {}
-    }
-  } catch {}
-  return @{ windowTitle = $windowTitle; appName = $appName; hwnd = $windowHwnd }
-}
-
-function Find-BestMatch($pairs, $nameNorm, $roleNorm) {
-  $best = $null
-  $bestScore = 0
-  $bestDepth = 999
-  foreach ($pair in $pairs) {
-    $node = $pair.node
-    if ($roleNorm -ne '') {
-      $ck = Remove-Diacritics ([string]$node.control) -replace '\s+', ''
-      if ($ck -ne $roleNorm) { continue }
-    }
-    $nn = Remove-Diacritics ([string]$node.name)
-    if ($nn -eq '') { continue }
-    $score = 0
-    if ($nn -eq $nameNorm) { $score = 1 }
-    elseif ($nn.Contains($nameNorm)) { $score = 0.8 }
-    else {
-      $hits = 0
-      $words = @($nameNorm -split '\s+' | Where-Object { $_.Length -gt 1 })
-      if ($words.Count -eq 0) { continue }
-      foreach ($w in $words) { if ($nn.Contains($w)) { $hits++ } }
-      if ($hits -eq 0) { continue }
-      $score = 0.3 + ($hits / $words.Count) * 0.4
-    }
-    $depth = [int]$node.depth
-    if ($score -gt $bestScore -or ($score -eq $bestScore -and $depth -lt $bestDepth)) {
-      $best = $pair
-      $bestScore = $score
-      $bestDepth = $depth
-    }
-  }
-  return $best
-}
-
-function Get-CompactTree($root, $maxDepth, $maxNodes) {
-  # One full walk returning @{ pairs; nodes; windowTitle; appName; hwnd; truncated }.
-  $script:count = 0
-  $script:truncated = $false
-  $script:maxNodes = $maxNodes
-  $collector = New-Object System.Collections.ArrayList
-  try {
-    $child = $walker.GetFirstChild($root)
-    $indexByKey = @{}
-    while ($null -ne $child -and -not $script:truncated) {
-      $childName = ''
-      $childControl = ''
-      $childAutoId = ''
-      try {
-        $childName = [string]$child.Current.Name
-        $childControl = Get-ControlKey $child
-        $childAutoId = [string]$child.Current.AutomationId
-      } catch {}
-      $key = "$childControl|$childName|$childAutoId"
-      if (-not $indexByKey.ContainsKey($key)) { $indexByKey[$key] = 0 } else { $indexByKey[$key]++ }
-      $seg = @{
-        control      = $childControl
-        name         = $childName
-        automationId = $childAutoId
-        index        = $indexByKey[$key]
-      }
-      Convert-Compact $child 0 @($seg) $maxDepth $collector
-      try { $child = $walker.GetNextSibling($child) } catch { $child = $null }
-    }
-  } catch {}
-  $pairs = @($collector | ForEach-Object { $_ })
-  $nodes = @($pairs | ForEach-Object { $_.node })
-  $info = Get-WindowInfo $root
-  return @{
-    pairs       = $pairs
-    nodes       = $nodes
-    windowTitle = $info.windowTitle
-    appName     = $info.appName
-    hwnd        = $info.hwnd
-    truncated   = [bool]$script:truncated
-  }
-}
-
-function Activate-TargetWindow($hwnd) {
-  if ($hwnd -eq [IntPtr]::Zero) { return }
-  try {
-    if ([Win32Input]::IsIconic($hwnd)) {
-      [Win32Input]::ShowWindow($hwnd, 9) | Out-Null
+    if ([Win32Input]::IsIconic($Hwnd)) {
+      [Win32Input]::ShowWindow($Hwnd, 9) | Out-Null
       Start-Sleep -Milliseconds 80
     }
     # Bypass Windows Foreground Lock by pulsing a zero keybd_event
     [Win32Input]::keybd_event(0, 0, 0, [UIntPtr]::Zero)
-    [Win32Input]::BringWindowToTop($hwnd) | Out-Null
-    [Win32Input]::SetForegroundWindow($hwnd) | Out-Null
+    [Win32Input]::BringWindowToTop($Hwnd) | Out-Null
+    [Win32Input]::SetForegroundWindow($Hwnd) | Out-Null
     Start-Sleep -Milliseconds 120
   } catch {}
 }
 
-function Assert-ForegroundApp($expectedApp) {
-  $expected = [string]$expectedApp
-  if (-not $expected -or $expected -eq '') { return }
+function Assert-TargetForeground {
+  param($TargetHwnd)
+  $target = [IntPtr]$TargetHwnd
+  if ($target -eq [IntPtr]::Zero) {
+    throw 'background_occluded: could not identify the target window handle to verify the foreground. Take a new desktop_snapshot and retry.'
+  }
+  $fg = [IntPtr]::Zero
+  try { $fg = [Win32Input]::GetForegroundWindow() } catch {}
+  if (Test-HwndRelation $fg $target) { return }
+  # Try active bring-forward once.
+  Activate-TargetWindow $target
+  try { $fg = [Win32Input]::GetForegroundWindow() } catch {}
+  if (Test-HwndRelation $fg $target) { return }
+  throw 'background_occluded: the target window is not in the foreground (another window may cover it or the user clicked elsewhere). Bring it forward and retry - never click or type blind.'
+}
+
+function Assert-ForegroundApp {
+  param([string]$ExpectedApp, $TargetHwnd)
+  $expected = [string]$ExpectedApp
+  $target = [IntPtr]::Zero
+  if ($null -ne $TargetHwnd) { $target = [IntPtr]$TargetHwnd }
+  if ($target -ne [IntPtr]::Zero) {
+    Assert-TargetForeground $target
+  }
+  $fgHwnd = [IntPtr]::Zero
+  try { $fgHwnd = [Win32Input]::GetForegroundWindow() } catch {}
+  if ($target -ne [IntPtr]::Zero -and -not (Test-HwndRelation $fgHwnd $target)) {
+    throw 'background_occluded: the target window is not in the foreground (another window may cover it or the user clicked elsewhere). Bring it forward and retry - never click or type blind.'
+  }
   $fgProc = ''
   try {
-    $hwnd = [Win32Input]::GetForegroundWindow()
     $fgPid = 0
-    [void][Win32Input]::GetWindowThreadProcessId($hwnd, [ref]$fgPid)
+    [void][Win32Input]::GetWindowThreadProcessId($fgHwnd, [ref]$fgPid)
     $proc = Get-Process -Id $fgPid -ErrorAction SilentlyContinue
     if ($null -ne $proc) { $fgProc = [string]$proc.ProcessName }
   } catch {}
   if ($fgProc -eq '') {
-    throw 'Could not verify the foreground window: refusing a blind click.'
+    throw 'foreground_changed: Could not verify the foreground window; refusing a blind click.'
   }
-  # Background services like GameInputSvc or UWP ApplicationFrameHost match
+  # Background services like GameInputSvc match; UWP frames are verified by
+  # the bound handle relationship above before accepting ApplicationFrameHost.
   if ($fgProc.ToLower() -eq 'gameinputsvc') { return }
-  if ($expected.ToLower() -eq 'applicationframehost' -or $fgProc.ToLower() -eq 'applicationframehost') { return }
-  if ($fgProc.ToLower() -ne $expected.ToLower()) {
-    throw "A janela ativa mudou para '$fgProc' (esperava '$expected'). Tire outro desktop_snapshot."
+  if ($expected -eq '') {
+    if ($target -ne [IntPtr]::Zero) { return }
+    throw 'foreground_changed: no expected app or bound window handle to verify the foreground window.'
+  }
+  $expectedLower = $expected.ToLower()
+  $fgLower = $fgProc.ToLower()
+  if ($expectedLower -eq 'applicationframehost' -or $fgLower -eq 'applicationframehost') {
+    if ($target -ne [IntPtr]::Zero) { return }
+    throw 'foreground_changed: could not verify the foreground window (ambiguous host process); take a new desktop_snapshot and retry.'
+  }
+  if ($fgLower -ne $expectedLower) {
+    throw "foreground_changed: A janela ativa mudou para '$fgProc' (esperava '$expected'). Tire outro desktop_snapshot."
   }
 }
 
-function Focus-Window($el) {
-  $cur = $el
+function Assert-RectTarget {
+  param($HwndValue, $Rect)
+  $hwnd = [IntPtr][long]$HwndValue
+  if ($hwnd -eq [IntPtr]::Zero) {
+    throw 'window_gone: a rect fallback requires a bound window handle. Take a new desktop_snapshot and retry.'
+  }
+  if (-not [Win32Input]::IsWindow($hwnd)) {
+    $script:boundStale = $true
+    throw 'window_gone: the bound window no longer exists.'
+  }
+  Assert-TargetForeground $hwnd
+  $winRect = New-Object Win32Input+RECT
+  if (-not [Win32Input]::GetWindowRect($hwnd, [ref]$winRect)) {
+    $script:boundStale = $true
+    throw 'window_gone: the bound window no longer exists.'
+  }
+  $cx = [int]$Rect.x + [int]($Rect.w / 2)
+  $cy = [int]$Rect.y + [int]($Rect.h / 2)
+  if ($cx -lt $winRect.Left -or $cx -ge $winRect.Right -or $cy -lt $winRect.Top -or $cy -ge $winRect.Bottom) {
+    throw 'background_occluded: the target rectangle is outside the bound window. Take a new desktop_snapshot and retry.'
+  }
+  $pt = New-Object Win32Input+POINT
+  $pt.X = $cx
+  $pt.Y = $cy
+  $hit = [Win32Input]::WindowFromPoint($pt)
+  if ($hit -eq [IntPtr]::Zero -or -not (Test-HwndRelation $hit $hwnd)) {
+    throw 'background_occluded: the target area is covered by another window. Bring it forward and take a new desktop_snapshot.'
+  }
+  return @{ x = $cx; y = $cy }
+}
+
+function Assert-BoundWindowMatches {
+  param($TargetHwnd)
+  if ($script:bindHwnd -le 0) { return }
+  $target = [IntPtr]$TargetHwnd
+  if ($target -eq [IntPtr]::Zero) {
+    throw 'background_occluded: could not identify the target window handle. Take a new desktop_snapshot and retry.'
+  }
+  if (-not (Test-HwndRelation $target ([IntPtr]$script:bindHwnd))) {
+    $script:boundStale = $true
+    throw 'window_gone: the target element belongs to a different window than the bound snapshot.'
+  }
+}
+
+function Focus-Window {
+  param($Element)
+  $walker = Get-ControlWalker
+  $cur = $Element
   $window = $null
   for ($i = 0; $i -lt 20 -and $null -ne $cur; $i++) {
     $ct = ''
@@ -350,30 +218,7 @@ function Focus-Window($el) {
   } catch { return [IntPtr]::Zero }
 }
 
-function Assert-TargetForeground($targetHwnd) {
-  if ($targetHwnd -eq [IntPtr]::Zero) { return }
-  $fg = [IntPtr]::Zero
-  try { $fg = [Win32Input]::GetForegroundWindow() } catch {}
-  if ($fg -eq $targetHwnd) { return }
-  # Check if target is ancestor of foreground window (e.g. UWP child windows, CoreWindow)
-  try {
-    $root = [Win32Input]::GetAncestor($fg, 2) # GA_ROOT
-    if ($root -eq $targetHwnd) { return }
-    $owner = [Win32Input]::GetAncestor($fg, 3) # GA_ROOTOWNER
-    if ($owner -eq $targetHwnd) { return }
-  } catch {}
-  # Try active bring-forward once
-  Activate-TargetWindow $targetHwnd
-  try { $fg = [Win32Input]::GetForegroundWindow() } catch {}
-  if ($fg -eq $targetHwnd) { return }
-  try {
-    $root = [Win32Input]::GetAncestor($fg, 2)
-    if ($root -eq $targetHwnd) { return }
-  } catch {}
-  throw 'background_occluded: the target window is not in the foreground (another window may cover it or the user clicked elsewhere). Bring it forward and retry — never click or type blind.'
-}
-
-function Save-InputContext() {
+function Save-InputContext {
   # Snapshot the real cursor and foreground window so a foreground fallback
   # can give them back afterwards. Best effort: never fails the action.
   $ctx = @{ x = $null; y = $null; hwnd = [IntPtr]::Zero }
@@ -385,74 +230,28 @@ function Save-InputContext() {
   return $ctx
 }
 
-function Restore-InputContext($ctx) {
-  if ($null -eq $ctx) { return $false }
+function Restore-InputContext {
+  param($Context)
+  if ($null -eq $Context) { return $false }
   $ok = $true
   try {
-    if ($null -ne $ctx.hwnd -and $ctx.hwnd -ne [IntPtr]::Zero) {
-      [Win32Input]::SetForegroundWindow($ctx.hwnd) | Out-Null
+    if ($null -ne $Context.hwnd -and $Context.hwnd -ne [IntPtr]::Zero) {
+      [Win32Input]::SetForegroundWindow($Context.hwnd) | Out-Null
     }
   } catch { $ok = $false }
   try {
-    if ($null -ne $ctx.x -and $null -ne $ctx.y) {
-      [Win32Input]::SetCursorPos([int]$ctx.x, [int]$ctx.y) | Out-Null
+    if ($null -ne $Context.x -and $null -ne $Context.y) {
+      [Win32Input]::SetCursorPos([int]$Context.x, [int]$Context.y) | Out-Null
     }
   } catch { $ok = $false }
   return $ok
 }
 
-function Invoke-Click($el, $noForeground) {
-  try {
-    $pat = $null
-    if ($el.TryGetCurrentPattern(
-        [System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) {
-      $pat.Invoke()
-      return @{ method = 'invoke'; delivery = 'background' }
-    }
-  } catch {}
-  try {
-    $pat = $null
-    if ($el.TryGetCurrentPattern(
-        [System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pat)) {
-      $pat.Select()
-      return @{ method = 'select'; delivery = 'background' }
-    }
-  } catch {}
-  try {
-    $pat = $null
-    if ($el.TryGetCurrentPattern(
-        [System.Windows.Automation.TogglePattern]::Pattern, [ref]$pat)) {
-      $pat.Toggle()
-      return @{ method = 'toggle'; delivery = 'background' }
-    }
-  } catch {}
-  # Mouse fallback needs the real cursor on the right window: only now
-  # disturb focus, never for the pattern paths above. The previous cursor
-  # and foreground window are restored right after the click.
-  if ($noForeground) { throw $noForegroundError }
-  $savedCtx = Save-InputContext
-  $targetHwnd = Focus-Window $el
-  try { $el.SetFocus() } catch {}
-  Start-Sleep -Milliseconds 100
-  try { Assert-TargetForeground $targetHwnd }
-  catch { Restore-InputContext $savedCtx | Out-Null; throw }
-  $r = $el.Current.BoundingRectangle
-  $cx = [int]($r.X + $r.Width / 2)
-  $cy = [int]($r.Y + $r.Height / 2)
-  [Win32Input]::SetCursorPos($cx, $cy) | Out-Null
-  Start-Sleep -Milliseconds 60
-  [Win32Input]::mouse_event(
-    [Win32Input]::MOUSEEVENTF_LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero)
-  Start-Sleep -Milliseconds 40
-  [Win32Input]::mouse_event(
-    [Win32Input]::MOUSEEVENTF_LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
-  $restored = Restore-InputContext $savedCtx
-  return @{ method = 'mouse'; delivery = 'foreground'; restored = [bool]$restored }
-}
-
-function Get-WindowHwnd($el) {
+function Get-WindowHwnd {
+  param($Element)
   # Target window handle without touching focus (read-only walk).
-  $cur = $el
+  $walker = Get-ControlWalker
+  $cur = $Element
   for ($i = 0; $i -lt 20 -and $null -ne $cur; $i++) {
     $ct = ''
     try { $ct = [string]$cur.Current.ControlType.ProgrammaticName } catch {}
@@ -467,63 +266,151 @@ function Get-WindowHwnd($el) {
   return [IntPtr]::Zero
 }
 
-function Invoke-Type($el, $text, $submit, $noForeground) {
+function Invoke-Click {
+  param($Element, [bool]$NoForeground, [string]$NoForegroundError)
   try {
     $pat = $null
-    if ($el.TryGetCurrentPattern(
-        [System.Windows.Automation.ValuePattern]::Pattern, [ref]$pat)) {
-      try {
-        $pat.SetValue([string]$text)
-      } catch {
-        # Some providers need focus before accepting a value.
-        if ($noForeground) { throw $noForegroundError }
-        $savedCtx = Save-InputContext
-        $targetHwnd = Focus-Window $el
-        try { $el.SetFocus() } catch {}
-        Start-Sleep -Milliseconds 100
-        $pat.SetValue([string]$text)
-        if ($submit) {
-          try { Assert-TargetForeground $targetHwnd }
-          catch { Restore-InputContext $savedCtx | Out-Null; throw }
-        }
-      }
-      if ($submit) {
-        Start-Sleep -Milliseconds 80
-        # Submit is a global keystroke: only send it when the target window
-        # really owns the foreground, else escalate briefly (focus, submit,
-        # restore) instead of confirming inside the user's window.
-        $submitHwnd = Get-WindowHwnd $el
-        $submitFg = [IntPtr]::Zero
-        try { $submitFg = [Win32Input]::GetForegroundWindow() } catch {}
-        if ($submitHwnd -ne [IntPtr]::Zero -and $submitFg -ne $submitHwnd) {
-          if ($noForeground) { throw $noForegroundError }
-          $savedCtx = Save-InputContext
-          Focus-Window $el | Out-Null
-          try { $el.SetFocus() } catch {}
-          Start-Sleep -Milliseconds 100
-          try { Assert-TargetForeground (Get-WindowHwnd $el) }
-          catch { Restore-InputContext $savedCtx | Out-Null; throw }
-          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-          $submitRestored = Restore-InputContext $savedCtx
-          return @{ method = 'value-submit'; delivery = 'foreground'; restored = [bool]$submitRestored }
-        }
-        # Even with the right window forward, Enter is a global keystroke.
-        if ($noForeground) { throw $noForegroundError }
-        [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-      }
-      return @{ method = 'value'; delivery = 'background' }
+    if ($Element.TryGetCurrentPattern(
+        [System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) {
+      $pat.Invoke()
+      return @{ method = 'invoke'; delivery = 'background' }
     }
   } catch {}
-  # Keystroke fallback needs focus on the right window.
-  if ($noForeground) { throw $noForegroundError }
+  try {
+    $pat = $null
+    if ($Element.TryGetCurrentPattern(
+        [System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pat)) {
+      $pat.Select()
+      return @{ method = 'select'; delivery = 'background' }
+    }
+  } catch {}
+  try {
+    $pat = $null
+    if ($Element.TryGetCurrentPattern(
+        [System.Windows.Automation.TogglePattern]::Pattern, [ref]$pat)) {
+      $pat.Toggle()
+      return @{ method = 'toggle'; delivery = 'background' }
+    }
+  } catch {}
+  # Mouse fallback needs the real cursor on the right window: only now
+  # disturb focus, never for the pattern paths above. The previous cursor
+  # and foreground window are restored right after the click.
+  if ($NoForeground) { throw $NoForegroundError }
   $savedCtx = Save-InputContext
-  $targetHwnd = Focus-Window $el
-  try { $el.SetFocus() } catch {}
+  $targetHwnd = Focus-Window $Element
+  if ($targetHwnd -eq [IntPtr]::Zero) {
+    Restore-InputContext $savedCtx | Out-Null
+    throw 'background_occluded: could not identify the target window handle for clicking. Take a new desktop_snapshot and retry.'
+  }
+  try { Assert-BoundWindowMatches $targetHwnd } catch { Restore-InputContext $savedCtx | Out-Null; throw }
+  try { $Element.SetFocus() } catch {}
+  Start-Sleep -Milliseconds 100
+  try { Assert-TargetForeground $targetHwnd }
+  catch { Restore-InputContext $savedCtx | Out-Null; throw }
+  $r = $Element.Current.BoundingRectangle
+  $cx = [int]($r.X + $r.Width / 2)
+  $cy = [int]($r.Y + $r.Height / 2)
+  [Win32Input]::SetCursorPos($cx, $cy) | Out-Null
+  Start-Sleep -Milliseconds 60
+  [Win32Input]::mouse_event(
+    [Win32Input]::MOUSEEVENTF_LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 40
+  [Win32Input]::mouse_event(
+    [Win32Input]::MOUSEEVENTF_LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
+  $restored = Restore-InputContext $savedCtx
+  return @{ method = 'mouse'; delivery = 'foreground'; restored = [bool]$restored }
+}
+
+function Invoke-Type {
+  param($Element, [string]$Text, [bool]$Submit, [bool]$NoForeground, [string]$NoForegroundError)
+  $pat = $null
+  $hasValue = $false
+  try {
+    $hasValue = $Element.TryGetCurrentPattern(
+      [System.Windows.Automation.ValuePattern]::Pattern, [ref]$pat)
+  } catch { $hasValue = $false }
+  if ($hasValue) {
+    $valueSet = $false
+    $savedFocusCtx = $null
+    try {
+      try {
+        $pat.SetValue([string]$Text)
+        $valueSet = $true
+      } catch {
+        # Some providers need focus before accepting a value.
+        if ($NoForeground) { throw $NoForegroundError }
+        $savedFocusCtx = Save-InputContext
+        $targetHwnd = Focus-Window $Element
+        if ($targetHwnd -eq [IntPtr]::Zero) {
+          throw 'background_occluded: could not identify the target window handle for typing. Take a new desktop_snapshot and retry.'
+        }
+        Assert-BoundWindowMatches $targetHwnd
+        try { $Element.SetFocus() } catch {}
+        Start-Sleep -Milliseconds 100
+        Assert-TargetForeground $targetHwnd
+        $pat.SetValue([string]$Text)
+        $valueSet = $true
+      }
+      if ($valueSet) {
+        $delivery = 'background'
+        if ($null -ne $savedFocusCtx) { $delivery = 'foreground' }
+        if ($Submit) {
+          Start-Sleep -Milliseconds 80
+          $submitHwnd = Get-WindowHwnd $Element
+          $submitFg = [IntPtr]::Zero
+          try { $submitFg = [Win32Input]::GetForegroundWindow() } catch {}
+          if ($submitHwnd -eq [IntPtr]::Zero) {
+            throw 'background_occluded: could not identify the target window handle for submit. Take a new desktop_snapshot and retry.'
+          }
+          if ($submitFg -ne $submitHwnd) {
+            if ($NoForeground) { throw $NoForegroundError }
+            $savedSubmitCtx = $savedFocusCtx
+            $ownsSubmitCtx = $false
+            if ($null -eq $savedSubmitCtx) {
+              $savedSubmitCtx = Save-InputContext
+              $ownsSubmitCtx = $true
+            }
+            try {
+              $focusHwnd = Focus-Window $Element
+              if ($focusHwnd -eq [IntPtr]::Zero) {
+                throw 'background_occluded: could not identify the target window handle for submit. Take a new desktop_snapshot and retry.'
+              }
+              Assert-BoundWindowMatches $focusHwnd
+              try { $Element.SetFocus() } catch {}
+              Start-Sleep -Milliseconds 100
+              Assert-TargetForeground $focusHwnd
+              [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+              $submitRestored = Restore-InputContext $savedSubmitCtx
+            } finally {
+              if ($ownsSubmitCtx) { Restore-InputContext $savedSubmitCtx | Out-Null }
+            }
+            return @{ method = 'value-submit'; delivery = 'foreground'; restored = [bool]$submitRestored }
+          }
+          if ($NoForeground) { throw $NoForegroundError }
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+        }
+        return @{ method = 'value'; delivery = $delivery }
+      }
+    } finally {
+      if ($null -ne $savedFocusCtx) { Restore-InputContext $savedFocusCtx | Out-Null }
+    }
+  }
+  # Keystroke fallback needs focus on the right window. It only runs when the
+  # ValuePattern was absent or never set a value (no retyping after submit).
+  if ($NoForeground) { throw $NoForegroundError }
+  $savedCtx = Save-InputContext
+  $targetHwnd = Focus-Window $Element
+  if ($targetHwnd -eq [IntPtr]::Zero) {
+    Restore-InputContext $savedCtx | Out-Null
+    throw 'background_occluded: could not identify the target window handle for typing. Take a new desktop_snapshot and retry.'
+  }
+  try { Assert-BoundWindowMatches $targetHwnd } catch { Restore-InputContext $savedCtx | Out-Null; throw }
+  try { $Element.SetFocus() } catch {}
   Start-Sleep -Milliseconds 120
   try { Assert-TargetForeground $targetHwnd }
   catch { Restore-InputContext $savedCtx | Out-Null; throw }
-  [System.Windows.Forms.SendKeys]::SendWait([string]$text)
-  if ($submit) {
+  [System.Windows.Forms.SendKeys]::SendWait((ConvertTo-SendKeysLiteral ([string]$Text)))
+  if ($Submit) {
     Start-Sleep -Milliseconds 80
     [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
   }
@@ -532,10 +419,26 @@ function Invoke-Type($el, $text, $submit, $noForeground) {
 }
 
 try {
-  if (-not $PayloadJson -or $PayloadJson -eq '') {
-    throw 'Empty payload'
+  $rawPayload = [string]$PayloadJson
+  if (-not $rawPayload -or $rawPayload -eq '') {
+    try {
+      $reader = New-Object System.IO.StreamReader(
+        [Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
+      try { $rawPayload = $reader.ReadToEnd() } finally { $reader.Dispose() }
+    } catch { $rawPayload = '' }
   }
-  $payload = $PayloadJson | ConvertFrom-Json
+  if (-not $rawPayload -or $rawPayload.Trim() -eq '') {
+    throw 'invalid_payload: Empty payload'
+  }
+  if ([System.Text.Encoding]::UTF8.GetByteCount($rawPayload) -gt $script:MomaiUiaMaxPayloadBytes) {
+    throw "payload_too_large: action payload exceeds $($script:MomaiUiaMaxPayloadBytes) bytes"
+  }
+  try {
+    $payload = $rawPayload | ConvertFrom-Json
+  } catch {
+    throw 'invalid_payload: payload is not valid JSON'
+  }
+  if ($null -eq $payload) { throw 'invalid_payload: Empty payload' }
   $path = @($payload.path)
   $action = [string]$payload.action
   if (-not $action) { $action = 'invoke' }
@@ -543,17 +446,26 @@ try {
   # Direct-coordinate actions need an explicit tree element or a fresh
   # rect: raw x/y without provenance is refused (no blind pixels).
   if ($action -eq 'mouse' -or $action -eq 'mousetype') {
-    throw 'Direct-coordinate actions were removed: use path/rect/focus flows.'
+    throw 'invalid_payload: Direct-coordinate actions were removed: use path/rect/focus flows.'
   }
 
-  if (($action -ne 'gotourl' -and $action -ne 'focuswindow') -and $path.Count -eq 0 -and [string]$payload.findName -eq '' -and [string]$payload.findRole -eq '') {
-    throw 'Empty element path'
+  $bindHwnd = 0
+  $rawHwnd = $payload.hwnd
+  if ($null -ne $rawHwnd -and ([string]$rawHwnd).Trim() -ne '') {
+    $parsedHwnd = 0L
+    if (-not [long]::TryParse(([string]$rawHwnd).Trim(), [ref]$parsedHwnd) -or $parsedHwnd -lt 0) {
+      throw 'invalid_payload: window handle must be a positive integer.'
+    }
+    $bindHwnd = $parsedHwnd
+  }
+  $script:bindHwnd = $bindHwnd
+
+  if (($action -ne 'gotourl' -and $action -ne 'focuswindow' -and $action -ne 'winsearch') -and $path.Count -eq 0 -and [string]$payload.findName -eq '' -and [string]$payload.findRole -eq '') {
+    throw 'invalid_payload: Empty element path'
   }
 
-  $maxDepth = 7
-  $maxNodes = 400
-  try { if ([int]$payload.maxDepth -gt 0) { $maxDepth = [int]$payload.maxDepth } } catch {}
-  try { if ([int]$payload.maxNodes -gt 0) { $maxNodes = [int]$payload.maxNodes } } catch {}
+  $maxDepth = Clamp-UiaInt $payload.maxDepth 7 0 16
+  $maxNodes = Clamp-UiaInt $payload.maxNodes 400 1 1000
   $returnTree = [bool]$payload.returnTree
   $findMode = ([string]$payload.findName -ne '' -or [string]$payload.findRole -ne '')
 
@@ -569,35 +481,57 @@ try {
   $root = [System.Windows.Automation.AutomationElement]::RootElement
   $el = $null
   $rectFallback = $null
-  $bindHwnd = 0
-  try { $bindHwnd = [long]$payload.hwnd } catch { $bindHwnd = 0 }
-  $boundStale = $false
+  $actionRoot = $null
   if ($findMode) {
     # FIND MODE: locate by name/role in one walk, act immediately on the
     # live element (no stale refs possible), fresh tree comes back below.
     # A bound window handle scopes the walk to the task window instead of
-    # the foreground one, so user clicks elsewhere don't hijack the task.
-    $searchRoot = Get-ForegroundRoot
-    if ($bindHwnd -ne 0) {
+    # the foreground one; an unresolvable bound handle fails closed.
+    if ($bindHwnd -gt 0) {
+      $boundPtr = [IntPtr]$bindHwnd
       $scoped = $null
+      if ([Win32Input]::IsWindow($boundPtr)) {
+        try {
+          $scoped = [System.Windows.Automation.AutomationElement]::FromHandle($boundPtr)
+        } catch { $scoped = $null }
+      }
+      if ($null -eq $scoped) {
+        $script:boundStale = $true
+        (New-UiaFailure 'window_gone' 'the bound window no longer exists.' -BoundStale | ConvertTo-Json -Compress)
+        return
+      }
+      $actionRoot = $scoped
+    } else {
+      $fgHwnd = [Win32Input]::GetForegroundWindow()
+      if ($fgHwnd -eq [IntPtr]::Zero) {
+        (New-UiaFailure 'no_foreground' 'there is no foreground window to search.' | ConvertTo-Json -Compress)
+        return
+      }
       try {
-        $scoped = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$bindHwnd)
-      } catch {}
-      if ($null -ne $scoped) { $searchRoot = $scoped } else { $boundStale = $true }
+        $actionRoot = [System.Windows.Automation.AutomationElement]::FromHandle($fgHwnd)
+      } catch { $actionRoot = $null }
+      if ($null -eq $actionRoot) {
+        (New-UiaFailure 'no_foreground' 'could not read the foreground window.' | ConvertTo-Json -Compress)
+        return
+      }
     }
+    $searchRoot = $actionRoot
     $pre = Get-CompactTree $searchRoot $maxDepth $maxNodes
     $best = Find-BestMatch $pre.pairs `
       (Remove-Diacritics ([string]$payload.findName)) `
-      ((Remove-Diacritics ([string]$payload.findRole)) -replace '\s+', '')
+      ((Remove-Diacritics ([string]$payload.findRole)) -replace '\s+', '') `
+      $maxDepth
     if ($null -eq $best) {
+      $missingError = "element_not_found: Elemento nao encontrado: '$([string]$payload.findName)'"
       (@{
         ok          = $false
-        error       = "Elemento nao encontrado: '$([string]$payload.findName)'"
+        errorCode   = 'element_not_found'
+        error       = $missingError
         nodes       = @($pre.nodes)
         windowTitle = $pre.windowTitle
         appName     = $pre.appName
         hwnd        = $pre.hwnd
-        boundStale  = [bool]$boundStale
+        boundStale  = [bool]$script:boundStale
         truncated   = [bool]$pre.truncated
       } | ConvertTo-Json -Depth 12 -Compress)
       return
@@ -607,44 +541,53 @@ try {
     # Element-free actions: no tree walk, keys/focus target the window directly.
     $el = $null
   } else {
-  # Path mode walks from the snapshot's own window when its handle rides
-  # along (refs from a scoped snapshot stay resolvable even when the user
-  # clicked elsewhere); otherwise the desktop root, as before.
-  $walkRoot = $root
-  $walkHwnd = 0
-  try { $walkHwnd = [long]$payload.hwnd } catch { $walkHwnd = 0 }
-  if ($walkHwnd -ne 0) {
+    # Path mode walks from the snapshot's own window when its handle rides
+    # along (refs from a scoped snapshot stay resolvable even when the user
+    # clicked elsewhere); an unresolvable bound handle fails closed.
+    $walkRoot = $root
+    if ($bindHwnd -gt 0) {
+      $walkPtr = [IntPtr]$bindHwnd
+      $scopedWalk = $null
+      if ([Win32Input]::IsWindow($walkPtr)) {
+        try {
+          $scopedWalk = [System.Windows.Automation.AutomationElement]::FromHandle($walkPtr)
+        } catch { $scopedWalk = $null }
+      }
+      if ($null -eq $scopedWalk) {
+        $script:boundStale = $true
+        (New-UiaFailure 'window_gone' 'the bound window no longer exists.' -BoundStale | ConvertTo-Json -Compress)
+        return
+      }
+      $walkRoot = $scopedWalk
+    }
+    $actionRoot = $walkRoot
     try {
-      $scopedWalk = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$walkHwnd)
-      if ($null -ne $scopedWalk) { $walkRoot = $scopedWalk }
-    } catch {}
-  }
-  try {
-    $parent = $walkRoot
-    foreach ($seg in $path) {
-      $el = Find-Child $parent $seg
-      if ($null -eq $el) { throw 'Elemento nao encontrado (a janela pode ter mudado)' }
-      $parent = $el
+      $parent = $walkRoot
+      foreach ($seg in $path) {
+        $el = Find-Child $parent $seg
+        if ($null -eq $el) { throw 'not_found' }
+        $parent = $el
+      }
+    } catch {
+      # Fresh-rect fallback: dynamic menus rebuild their tree constantly, so a
+      # path walk can fail even seconds after the dump. A seconds-old rectangle
+      # from a fresh snapshot still points at the right pixels, but it is only
+      # used after verifying the bound window and the point under the rectangle.
+      $r = $payload.rect
+      if ($r -and $r.w -gt 0 -and $r.h -gt 0) {
+        $rectFallback = @{ x = [int]$r.x; y = [int]$r.y; w = [int]$r.w; h = [int]$r.h }
+        $el = $null
+      } else {
+        throw 'element_not_found: Elemento nao encontrado (a janela pode ter mudado)'
+      }
     }
-  } catch {
-    # Fresh-rect fallback: dynamic menus rebuild their tree constantly, so a
-    # path walk can fail even seconds after the dump. A seconds-old rectangle
-    # from a fresh snapshot still points at the right pixels.
-    $r = $payload.rect
-    if ($r -and $r.w -gt 0 -and $r.h -gt 0) {
-      $rectFallback = @{ x = [int]$r.x; y = [int]$r.y; w = [int]$r.w; h = [int]$r.h }
-      $el = $null
-    } else {
-      throw
-    }
-  }
   }
 
   $name = ''
   if ($null -ne $el) {
-    try { $name = [string]$el.Current.Name } catch {}
+    try { $name = Limit-UiaText ([string]$el.Current.Name) $script:MomaiUiaMaxNameLength } catch {}
   } elseif ($null -ne $rectFallback) {
-    $name = [string]$payload.name
+    $name = Limit-UiaText ([string]$payload.name) $script:MomaiUiaMaxNameLength
   } elseif ($action -eq 'gotourl') {
     $name = [string]$payload.text
   } elseif ($action -eq 'focuswindow') {
@@ -653,13 +596,16 @@ try {
 
   $info = $null
   if ($action -eq 'winsearch') {
-    # Legacy fallback only: the runtime now resolves Start apps directly and
+    # Legacy fallback only: the runtime resolves Start apps directly and
     # launches via shell:AppsFolder. Simulating the Start menu steals focus,
-    # so this path is foreground by definition.
+    # so this path is foreground by definition and never bypasses guardrails.
+    if ($noForeground) { throw $noForegroundError }
+    $searchText = [string]$payload.text
+    if (-not $searchText) { throw 'invalid_payload: Empty search text' }
     $savedCtx = Save-InputContext
     [System.Windows.Forms.SendKeys]::SendWait('^{ESC}')
     Start-Sleep -Milliseconds 700
-    [System.Windows.Forms.SendKeys]::SendWait([string]$payload.text)
+    [System.Windows.Forms.SendKeys]::SendWait((ConvertTo-SendKeysLiteral $searchText))
     Start-Sleep -Milliseconds 1200
     [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
     Start-Sleep -Milliseconds 1000
@@ -668,24 +614,35 @@ try {
   } elseif ($action -eq 'gotourl') {
     # Element-free navigation: Ctrl+L focuses the address bar in any
     # browser (no locale-fragile name lookup), then the already-escaped
-    # address is typed and confirmed. A bound window handle steers the
-    # keys to the task window even when the user clicked elsewhere.
+    # address is typed and confirmed. Requires a verifiable bound window
+    # handle; never types into whatever happens to be focused.
+    if ($noForeground) { throw $noForegroundError }
     $gotoText = [string]$payload.text
-    if (-not $gotoText) { throw 'Empty URL' }
-    $gotoHwnd = 0
-    try { $gotoHwnd = [long]$payload.hwnd } catch { $gotoHwnd = 0 }
-    if ($gotoHwnd -ne 0) {
-      try {
-        $gh = [IntPtr]$gotoHwnd
-        if ([Win32Input]::IsIconic($gh)) {
-          [Win32Input]::ShowWindow($gh, 9) | Out-Null
-          Start-Sleep -Milliseconds 200
-        }
-        [Win32Input]::SetForegroundWindow($gh) | Out-Null
-        Start-Sleep -Milliseconds 250
-      } catch {}
+    if (-not $gotoText) { throw 'invalid_payload: Empty URL' }
+    if ($bindHwnd -le 0) {
+      throw 'window_gone: gotourl requires a bound window handle; take a new desktop_snapshot and retry.'
     }
-    Assert-ForegroundApp ([string]$payload.app)
+    $gh = [IntPtr]$bindHwnd
+    $probe = $null
+    if ([Win32Input]::IsWindow($gh)) {
+      try {
+        $probe = [System.Windows.Automation.AutomationElement]::FromHandle($gh)
+      } catch { $probe = $null }
+    }
+    if ($null -eq $probe) {
+      $script:boundStale = $true
+      throw 'window_gone: the bound window no longer exists.'
+    }
+    $actionRoot = $probe
+    try {
+      if ([Win32Input]::IsIconic($gh)) {
+        [Win32Input]::ShowWindow($gh, 9) | Out-Null
+        Start-Sleep -Milliseconds 200
+      }
+      [Win32Input]::SetForegroundWindow($gh) | Out-Null
+      Start-Sleep -Milliseconds 250
+    } catch {}
+    Assert-ForegroundApp ([string]$payload.app) $gh
     [System.Windows.Forms.SendKeys]::SendWait('^l')
     Start-Sleep -Milliseconds 600
     [System.Windows.Forms.SendKeys]::SendWait($gotoText)
@@ -697,24 +654,29 @@ try {
     # Brings a bound window back after focus was stolen mid-task (user
     # clicked elsewhere): restore when minimized, take the foreground,
     # and prove it before reporting ok. One shot, no retries here.
-    $focusHwnd = 0
-    try { $focusHwnd = [long]$payload.hwnd } catch { $focusHwnd = 0 }
-    if ($focusHwnd -eq 0) { throw 'Empty window handle' }
-    $fh = [IntPtr]$focusHwnd
+    if ($bindHwnd -le 0) { throw 'invalid_payload: Empty window handle' }
+    $fh = [IntPtr]$bindHwnd
     $probe = $null
-    try {
-      $probe = [System.Windows.Automation.AutomationElement]::FromHandle($fh)
-    } catch {}
-    if ($null -eq $probe) { throw 'window_gone: the bound window no longer exists.' }
+    if ([Win32Input]::IsWindow($fh)) {
+      try {
+        $probe = [System.Windows.Automation.AutomationElement]::FromHandle($fh)
+      } catch { $probe = $null }
+    }
+    if ($null -eq $probe) {
+      $script:boundStale = $true
+      throw 'window_gone: the bound window no longer exists.'
+    }
+    $actionRoot = $probe
     Activate-TargetWindow $fh
     Assert-TargetForeground $fh
     $info = @{ method = 'focus'; delivery = 'foreground'; restored = $false }
   } elseif ($null -ne $rectFallback -and ($action -eq 'invoke' -or $action -eq 'click')) {
     if ($noForeground) { throw $noForegroundError }
-    Assert-ForegroundApp ([string]$payload.app)
+    $center = Assert-RectTarget $bindHwnd $rectFallback
+    Assert-ForegroundApp ([string]$payload.app) $bindHwnd
     $savedCtx = Save-InputContext
-    $cx = $rectFallback.x + [int]($rectFallback.w / 2)
-    $cy = $rectFallback.y + [int]($rectFallback.h / 2)
+    $cx = $center.x
+    $cy = $center.y
     [Win32Input]::SetCursorPos($cx, $cy) | Out-Null
     Start-Sleep -Milliseconds 60
     [Win32Input]::mouse_event(
@@ -726,11 +688,12 @@ try {
     $info = @{ method = 'mouse-rect'; delivery = 'foreground'; restored = [bool]$restored }
   } elseif ($null -ne $rectFallback) {
     if ($noForeground) { throw $noForegroundError }
-    Assert-ForegroundApp ([string]$payload.app)
-    # Focus the field with a click, then type into the foreground window.
+    $center = Assert-RectTarget $bindHwnd $rectFallback
+    Assert-ForegroundApp ([string]$payload.app) $bindHwnd
+    # Focus the field with a click, then type into the verified foreground window.
     $savedCtx = Save-InputContext
-    $cx = $rectFallback.x + [int]($rectFallback.w / 2)
-    $cy = $rectFallback.y + [int]($rectFallback.h / 2)
+    $cx = $center.x
+    $cy = $center.y
     [Win32Input]::SetCursorPos($cx, $cy) | Out-Null
     Start-Sleep -Milliseconds 60
     [Win32Input]::mouse_event(
@@ -742,7 +705,7 @@ try {
     if ($action -eq 'press') {
       [System.Windows.Forms.SendKeys]::SendWait([string]$payload.key)
     } else {
-      [System.Windows.Forms.SendKeys]::SendWait([string]$payload.text)
+      [System.Windows.Forms.SendKeys]::SendWait((ConvertTo-SendKeysLiteral ([string]$payload.text)))
       if ([bool]$payload.submit) {
         Start-Sleep -Milliseconds 80
         [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
@@ -751,54 +714,66 @@ try {
     $restored = Restore-InputContext $savedCtx
     $info = @{ method = 'sendkeys-rect'; delivery = 'foreground'; restored = [bool]$restored }
   } else {
-  switch ($action) {
-    'invoke'   { $info = Invoke-Click $el $noForeground }
-    'click'    { $info = Invoke-Click $el $noForeground }
-    'setvalue' { $info = Invoke-Type $el ([string]$payload.text) ([bool]$payload.submit) $noForeground }
-    'sendkeys' { $info = Invoke-Type $el ([string]$payload.text) ([bool]$payload.submit) $noForeground }
-    'press' {
-      if ($noForeground) { throw $noForegroundError }
-      $savedCtx = Save-InputContext
-      $targetHwnd = Focus-Window $el
-      try { $el.SetFocus() } catch {}
-      Start-Sleep -Milliseconds 100
-      try { Assert-TargetForeground $targetHwnd }
-      catch { Restore-InputContext $savedCtx | Out-Null; throw }
-      [System.Windows.Forms.SendKeys]::SendWait([string]$payload.key)
-      $restored = Restore-InputContext $savedCtx
-      $info = @{ method = 'sendkeys'; delivery = 'foreground'; restored = [bool]$restored }
+    switch ($action) {
+      'invoke'   { $info = Invoke-Click $el $noForeground $noForegroundError }
+      'click'    { $info = Invoke-Click $el $noForeground $noForegroundError }
+      'setvalue' { $info = Invoke-Type $el ([string]$payload.text) ([bool]$payload.submit) $noForeground $noForegroundError }
+      'sendkeys' { $info = Invoke-Type $el ([string]$payload.text) ([bool]$payload.submit) $noForeground $noForegroundError }
+      'press' {
+        if ($noForeground) { throw $noForegroundError }
+        $savedCtx = Save-InputContext
+        $targetHwnd = Focus-Window $el
+        if ($targetHwnd -eq [IntPtr]::Zero) {
+          Restore-InputContext $savedCtx | Out-Null
+          throw 'background_occluded: could not identify the target window handle for pressing. Take a new desktop_snapshot and retry.'
+        }
+        try { Assert-BoundWindowMatches $targetHwnd } catch { Restore-InputContext $savedCtx | Out-Null; throw }
+        try { $el.SetFocus() } catch {}
+        Start-Sleep -Milliseconds 100
+        try { Assert-TargetForeground $targetHwnd }
+        catch { Restore-InputContext $savedCtx | Out-Null; throw }
+        [System.Windows.Forms.SendKeys]::SendWait([string]$payload.key)
+        $restored = Restore-InputContext $savedCtx
+        $info = @{ method = 'sendkeys'; delivery = 'foreground'; restored = [bool]$restored }
+      }
+      default { throw "invalid_payload: Acao desconhecida: $action" }
     }
-    default { throw "Acao desconhecida: $action" }
-  }
   }
 
   if ($returnTree -or $findMode) {
     # Fresh tree in the SAME session: no second process, no stale refs.
-    # Follows the same root the search used (bound window when present).
-    $postRoot = $searchRoot
-    if ($null -eq $postRoot) { $postRoot = Get-ForegroundRoot }
+    # Follows the same action root every branch used for the walk/action.
+    $postRoot = $actionRoot
+    if ($null -eq $postRoot) {
+      $fgPost = [IntPtr]::Zero
+      try { $fgPost = [Win32Input]::GetForegroundWindow() } catch {}
+      if ($fgPost -ne [IntPtr]::Zero) {
+        try { $postRoot = [System.Windows.Automation.AutomationElement]::FromHandle($fgPost) } catch { $postRoot = $null }
+      }
+      if ($null -eq $postRoot) { $postRoot = [System.Windows.Automation.AutomationElement]::RootElement }
+    }
     $post = Get-CompactTree $postRoot $maxDepth $maxNodes
     $postTree = @{
       nodes       = @($post.nodes)
       windowTitle = $post.windowTitle
       appName     = $post.appName
       hwnd        = $post.hwnd
-      boundStale  = [bool]$boundStale
+      boundStale  = [bool]$script:boundStale
       truncated   = [bool]$post.truncated
     }
   }
 
   $output = @{
-    ok     = $true
-    action = $action
-    method = [string]$info.method
-    delivery = [string]$info.delivery
-    name   = $name
-    hwnd   = 0
-    boundStale = [bool]$boundStale
+    ok         = $true
+    action     = $action
+    method     = [string]$info.method
+    delivery   = [string]$info.delivery
+    name       = $name
+    hwnd       = 0
+    boundStale = [bool]$script:boundStale
   }
   if ($null -ne $postTree -and $postTree.hwnd) { $output.hwnd = [long]$postTree.hwnd }
-  if ($info.restored -ne $null) { $output.restored = [bool]$info.restored }
+  if ($null -ne $info.restored) { $output.restored = [bool]$info.restored }
   if ($null -ne $postTree) {
     $output.nodes = $postTree.nodes
     $output.windowTitle = $postTree.windowTitle
@@ -809,5 +784,12 @@ try {
     ($output | ConvertTo-Json -Compress)
   }
 } catch {
-  (@{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress)
+  $rawMessage = [string]$_.Exception.Message
+  $err = Get-UiaErrorCode $rawMessage
+  @{
+    ok         = $false
+    errorCode  = [string]$err.code
+    error      = $rawMessage
+    boundStale = [bool]$script:boundStale
+  } | ConvertTo-Json -Compress
 }

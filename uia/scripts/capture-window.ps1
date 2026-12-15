@@ -3,9 +3,10 @@
   Captures ONE top-level window to a JPEG file, without touching focus.
   PrintWindow(PW_RENDERFULLCONTENT) renders the window even when it sits
   behind the foreground; GPU-composited windows that come back blank fall
-  back to a screen-region copy while the window is visible.
+  back to a screen-region copy only when the target is foreground/topmost
+  at the sampled coordinates, so occluders never leak into captures.
   Output: single compressed JSON line
-    { ok, path?, width?, height?, method?, error? }
+    { ok, path?, width?, height?, method?, errorCode?, error? }
 #>
 param(
   [Parameter(Mandatory = $true)][long]$Hwnd,
@@ -17,50 +18,76 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 Add-Type -AssemblyName System.Drawing
+. (Join-Path $PSScriptRoot 'uia-common.ps1')
+Import-MomaiUiaNative
 
-Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-public static class MomaiWindowCapture {
-  [StructLayout(LayoutKind.Sequential)]
-  public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
-  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
-  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-}
-'@
+$script:MaxCaptureWidth = 4096
+$script:MaxCaptureHeight = 4096
 
 # Physical pixels from GetWindowRect/BitBlt: without this the bitmap comes
 # out scaled on displays above 100%.
-try { [void][MomaiWindowCapture]::SetProcessDPIAware() } catch {}
+try { [void][Win32Input]::SetProcessDPIAware() } catch {}
 
-function Save-Jpeg($bitmap, $path, $quality) {
+function Save-Jpeg {
+  param($Bitmap, [string]$Path, [int]$QualityValue)
   $encoder = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() |
     Where-Object { $_.MimeType -eq 'image/jpeg' } |
     Select-Object -First 1
   $params = New-Object System.Drawing.Imaging.EncoderParameters 1
   $params.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter(
-    [System.Drawing.Imaging.Encoder]::Quality, [long]$quality)
-  $dir = Split-Path -Parent $path
+    [System.Drawing.Imaging.Encoder]::Quality, [long]$QualityValue)
+  $dir = Split-Path -Parent $Path
   if ($dir -and -not (Test-Path -LiteralPath $dir)) {
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
   }
-  $bitmap.Save($path, $encoder, $params)
-  $params.Dispose()
+  try {
+    $Bitmap.Save($Path, $encoder, $params)
+  } finally {
+    $params.Dispose()
+  }
 }
 
-function Test-BitmapBlank($bitmap) {
+function Test-BitmapBlank {
+  param($Bitmap)
   # Coarse grid sample: an all-black result means PrintWindow rendered
-  # nothing for this window (GPU-composited apps), so the caller retries
-  # with a screen-region copy while the window is visible.
-  $stepX = [Math]::Max(1, [int]($bitmap.Width / 24))
-  $stepY = [Math]::Max(1, [int]($bitmap.Height / 24))
-  for ($y = 0; $y -lt $bitmap.Height; $y += $stepY) {
-    for ($x = 0; $x -lt $bitmap.Width; $x += $stepX) {
-      $pixel = $bitmap.GetPixel($x, $y)
+  # nothing for this window (GPU-composited apps). Dark windows with any
+  # drawn pixel above pure black are not misclassified.
+  if ($Bitmap.Width -le 0 -or $Bitmap.Height -le 0) { return $true }
+  $stepX = [Math]::Max(1, [int]($Bitmap.Width / 24))
+  $stepY = [Math]::Max(1, [int]($Bitmap.Height / 24))
+  $sawPixel = $false
+  for ($y = 0; $y -lt $Bitmap.Height; $y += $stepY) {
+    for ($x = 0; $x -lt $Bitmap.Width; $x += $stepX) {
+      $sawPixel = $true
+      $pixel = $Bitmap.GetPixel($x, $y)
       if ($pixel.R -ne 0 -or $pixel.G -ne 0 -or $pixel.B -ne 0) { return $false }
+    }
+  }
+  return $sawPixel
+}
+
+function Test-WindowExposedAtPoints {
+  param($Handle, $Rect)
+  # Screen fallback is only allowed when the target window really owns the
+  # foreground and the sampled pixels hit it (no occluding window on top).
+  $fg = [Win32Input]::GetForegroundWindow()
+  if ($fg -eq [IntPtr]::Zero) { return $false }
+  if (-not (Test-HwndRelation $fg $Handle)) { return $false }
+  $width = $Rect.Right - $Rect.Left
+  $height = $Rect.Bottom - $Rect.Top
+  if ($width -le 0 -or $height -le 0) { return $false }
+  $points = @(
+    @{ x = [int]($Rect.Left + $width / 2); y = [int]($Rect.Top + $height / 2) },
+    @{ x = [int]($Rect.Left + $width / 4); y = [int]($Rect.Top + $height / 4) },
+    @{ x = [int]($Rect.Left + ($width * 3) / 4); y = [int]($Rect.Top + ($height * 3) / 4) }
+  )
+  foreach ($p in $points) {
+    $pt = New-Object Win32Input+POINT
+    $pt.X = [int]$p.x
+    $pt.Y = [int]$p.y
+    $hit = [Win32Input]::WindowFromPoint($pt)
+    if ($hit -eq [IntPtr]::Zero -or -not (Test-HwndRelation $hit $Handle)) {
+      return $false
     }
   }
   return $true
@@ -68,13 +95,20 @@ function Test-BitmapBlank($bitmap) {
 
 $result = @{ ok = $false }
 try {
+  if ($Hwnd -le 0) { throw 'invalid_payload: window handle must be a positive integer.' }
   $handle = [IntPtr]::new($Hwnd)
-  if ([MomaiWindowCapture]::IsIconic($handle)) { throw 'window is minimized' }
-  $rect = New-Object MomaiWindowCapture+RECT
-  if (-not [MomaiWindowCapture]::GetWindowRect($handle, [ref]$rect)) { throw 'GetWindowRect failed' }
+  if (-not [Win32Input]::IsWindow($handle)) {
+    throw 'window_gone: the window no longer exists.'
+  }
+  if ([Win32Input]::IsIconic($handle)) { throw 'window_minimized: window is minimized' }
+  $rect = New-Object Win32Input+RECT
+  if (-not [Win32Input]::GetWindowRect($handle, [ref]$rect)) { throw 'window_gone: GetWindowRect failed' }
   $width = $rect.Right - $rect.Left
   $height = $rect.Bottom - $rect.Top
-  if ($width -le 0 -or $height -le 0) { throw 'window has no size' }
+  if ($width -le 0 -or $height -le 0) { throw 'window_gone: window has no size' }
+  if ($width -gt $script:MaxCaptureWidth -or $height -gt $script:MaxCaptureHeight) {
+    throw "window_too_large: window dimensions ${width}x${height} exceed ${($script:MaxCaptureWidth)}x${($script:MaxCaptureHeight)}."
+  }
 
   $bitmap = New-Object System.Drawing.Bitmap $width, $height
   $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
@@ -82,16 +116,19 @@ try {
   try {
     $printed = $false
     $hdc = $graphics.GetHdc()
-    try { $printed = [MomaiWindowCapture]::PrintWindow($handle, $hdc, 2) }
+    try { $printed = [Win32Input]::PrintWindow($handle, $hdc, 2) }
     finally { $graphics.ReleaseHdc($hdc) }
     if (-not $printed -or (Test-BitmapBlank $bitmap)) {
-      if ([MomaiWindowCapture]::IsWindowVisible($handle)) {
+      if ([Win32Input]::IsWindowVisible($handle)) {
+        if (-not (Test-WindowExposedAtPoints $handle $rect)) {
+          throw 'window_occluded: the window is not foreground/topmost at its coordinates; screen fallback refused.'
+        }
         $graphics.CopyFromScreen(
           $rect.Left, $rect.Top, 0, 0,
           (New-Object System.Drawing.Size $width, $height))
         $method = 'screen'
       } elseif (-not $printed) {
-        throw 'PrintWindow failed and the window is not visible'
+        throw 'window_capture_failed: PrintWindow failed and the window is not visible'
       }
     }
   } finally {
@@ -102,7 +139,9 @@ try {
   $bitmap.Dispose()
   $result = @{ ok = $true; path = [string]$OutPath; width = $width; height = $height; method = $method }
 } catch {
-  $result = @{ ok = $false; error = [string]$_.Exception.Message }
+  $rawMessage = [string]$_.Exception.Message
+  $err = Get-UiaErrorCode $rawMessage
+  $result = @{ ok = $false; errorCode = [string]$err.code; error = $rawMessage }
 }
 
 ($result | ConvertTo-Json -Depth 4 -Compress)

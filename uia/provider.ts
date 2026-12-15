@@ -1,6 +1,35 @@
-const { execFile } = require('node:child_process')
+const childProcess = require('node:child_process')
 const nodePath = require('node:path')
 const nodeOs = require('node:os')
+const nodeCrypto = require('node:crypto')
+
+let execFileImpl = childProcess.execFile
+let platformOverride = null
+
+const MAX_PAYLOAD_BYTES = 64 * 1024
+const MAX_CONCURRENT_SCRIPTS = 2
+
+let activeScripts = 0
+const scriptWaiters: Array<() => void> = []
+
+function acquireScriptSlot() {
+  if (activeScripts < MAX_CONCURRENT_SCRIPTS) {
+    activeScripts += 1
+    return Promise.resolve()
+  }
+  return new Promise<void>((resolve) => {
+    scriptWaiters.push(resolve)
+  })
+}
+
+function releaseScriptSlot() {
+  const next = scriptWaiters.shift()
+  if (next) {
+    next()
+    return
+  }
+  if (activeScripts > 0) activeScripts -= 1
+}
 
 const DUMP_TIMEOUT_MS = 20000
 const INVOKE_TIMEOUT_MS = 15000
@@ -14,7 +43,27 @@ const VISION_DESCRIBE_TIMEOUT_MS = 90000
 const VISION_DESCRIBE_MAX_TOKENS = 512
 
 function isSupported() {
-  return process.platform === 'win32'
+  return (platformOverride || process.platform) === 'win32'
+}
+
+function normalizeWindowHandle(value, opts?: { allowOmitted?: boolean }) {
+  const allowOmitted = !!(opts && opts.allowOmitted === true)
+  if (allowOmitted) {
+    if (value === undefined || value === null || value === '' || value === 0 || value === '0') return 0
+  }
+  const n = Number(value)
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n <= 0) return null
+  return n
+}
+
+function buildActionPayload(action, defaults) {
+  const base = action && typeof action === 'object' ? action : {}
+  const payload = defaults ? { ...defaults, ...base } : base
+  const text = JSON.stringify(payload)
+  if (Buffer.byteLength(text, 'utf8') > MAX_PAYLOAD_BYTES) {
+    throw new Error(`payload_too_large: action payload exceeds ${MAX_PAYLOAD_BYTES} bytes`)
+  }
+  return text
 }
 
 function scriptPath(name: string) {
@@ -36,37 +85,83 @@ function parseJsonOutput(stdout: unknown) {
   throw new Error('Could not parse automation output')
 }
 
-function runScript(name: string, args?: string[], timeoutMs?: number): Promise<any> {
+function runScript(
+  name: string,
+  args?: string[],
+  timeoutMs?: number,
+  opts?: { stdin?: string }
+): Promise<any> {
   return new Promise((resolve, reject) => {
     if (!isSupported()) {
       reject(new Error('NOT_SUPPORTED'))
       return
     }
-    const fullArgs = [
-      '-NoProfile',
-      '-NonInteractive',
-      '-ExecutionPolicy', 'Bypass',
-      '-File', scriptPath(name),
-    ].concat(args || [])
-    const child = execFile('powershell.exe', fullArgs, {
-      timeout: timeoutMs || DUMP_TIMEOUT_MS,
-      maxBuffer: 16 * 1024 * 1024,
-      windowsHide: true,
-    }, (err: any, stdout: any, stderr: any) => {
-      if (err) {
-        const detail = String(stderr || err.message || '').slice(0, 500)
-        reject(new Error(`Automation script failed: ${detail}`))
+    const options = opts && typeof opts === 'object' ? opts : {}
+    const timeout = timeoutMs || DUMP_TIMEOUT_MS
+    const stdinText =
+      options.stdin !== undefined && options.stdin !== null
+        ? String(options.stdin)
+        : null
+    if (stdinText !== null && Buffer.byteLength(stdinText, 'utf8') > MAX_PAYLOAD_BYTES) {
+      reject(new Error(`payload_too_large: action payload exceeds ${MAX_PAYLOAD_BYTES} bytes`))
+      return
+    }
+    acquireScriptSlot().then(() => {
+      let settled = false
+      const finish = (fn: () => void) => {
+        if (settled) return
+        settled = true
+        releaseScriptSlot()
+        fn()
+      }
+      const fullArgs = [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy', 'Bypass',
+        '-File', scriptPath(name),
+      ].concat(args || [])
+      const callback = (err: any, stdout: any, stderr: any) => {
+        if (err) {
+          const timedOut = err.killed === true || /timed?\s*out/i.test(String(err.message || ''))
+          const detail = String(
+            stderr || (timedOut ? `timed out after ${timeout}ms` : err.message) || ''
+          ).slice(0, 500)
+          finish(() => reject(new Error(`Automation script failed: ${detail}`)))
+          return
+        }
+        try {
+          const parsed = parseJsonOutput(stdout)
+          finish(() => resolve(parsed))
+        } catch (parseErr) {
+          finish(() => reject(parseErr))
+        }
+      }
+      let child: any = null
+      try {
+        child = execFileImpl('powershell.exe', fullArgs, {
+          timeout,
+          maxBuffer: 16 * 1024 * 1024,
+          windowsHide: true,
+        }, callback)
+      } catch (spawnErr: any) {
+        finish(() => reject(new Error(`Could not start automation: ${spawnErr.message}`)))
         return
       }
-      try {
-        resolve(parseJsonOutput(stdout))
-      } catch (parseErr) {
-        reject(parseErr)
+      if (child && child.stdin) {
+        try {
+          if (typeof child.stdin.on === 'function') child.stdin.on('error', () => {})
+          if (stdinText !== null) child.stdin.end(stdinText, 'utf8')
+          else child.stdin.end()
+        } catch {
+          /* child exited before stdin could be written */
+        }
       }
-    })
-    child.on('error', (spawnErr: any) => {
-      reject(new Error(`Could not start automation: ${spawnErr.message}`))
-    })
+      if (child && typeof child.on === 'function') {
+        child.on('error', (spawnErr: any) => {
+          finish(() => reject(new Error(`Could not start automation: ${spawnErr.message}`)))
+        })
+      }
+    }).catch((err: any) => reject(err))
   })
 }
 
@@ -75,15 +170,18 @@ function runScript(name: string, args?: string[], timeoutMs?: number): Promise<a
  * 'desktop' (whole desktop, heavier). Pass a window handle to read that
  * window instead of the foreground one; 0/omitted keeps foreground.
  */
-function dumpTree(scope: string, hwnd: unknown) {
+async function dumpTree(scope: string, hwnd: unknown) {
   const safeScope = scope === 'desktop' ? 'desktop' : 'active'
   const args = [
     '-Scope', safeScope,
     '-MaxDepth', '7',
     '-MaxNodes', '400',
   ]
-  const id = Math.trunc(Number(hwnd) || 0)
-  if (Number.isFinite(id) && id !== 0) args.push('-Hwnd', String(id))
+  const id = normalizeWindowHandle(hwnd, { allowOmitted: true })
+  if (id === null) {
+    throw new Error('invalid_payload: window handle must be a positive integer')
+  }
+  if (id > 0) args.push('-Hwnd', String(id))
   return runScript('dump-uia.ps1', args, DUMP_TIMEOUT_MS)
 }
 
@@ -100,10 +198,9 @@ function listWindows() {
  * action: { path, action: 'invoke'|'click'|'setvalue'|'sendkeys'|'press',
  *           text?, submit?, key? }
  */
-function invokeAction(action: any) {
-  return runScript('invoke-uia.ps1', [
-    '-PayloadJson', JSON.stringify(action || {}),
-  ], INVOKE_TIMEOUT_MS)
+async function invokeAction(action: any) {
+  const payload = buildActionPayload(action, null)
+  return runScript('invoke-uia.ps1', [], INVOKE_TIMEOUT_MS, { stdin: payload })
 }
 
 const ACT_TIMEOUT_MS = 25000
@@ -115,10 +212,9 @@ const ACT_TIMEOUT_MS = 25000
  * action: { findName?, findRole?, action, text?, submit?, key?,
  *           returnTree?, maxDepth?, maxNodes? }
  */
-function actOnTree(action: any) {
-  return runScript('invoke-uia.ps1', [
-    '-PayloadJson', JSON.stringify({ returnTree: true, ...(action || {}) }),
-  ], ACT_TIMEOUT_MS)
+async function actOnTree(action: any) {
+  const payload = buildActionPayload(action, { returnTree: true })
+  return runScript('invoke-uia.ps1', [], ACT_TIMEOUT_MS, { stdin: payload })
 }
 
 /**
@@ -144,14 +240,15 @@ function downscaleShot(jpeg: any, shot: any, maxWidth: number, quality: number) 
       dst[d + 3] = 255
     }
   }
-  return jpeg.encode({ data: dst, width: dstW, height: dstH }, quality).data
+  const buffer = jpeg.encode({ data: dst, width: dstW, height: dstH }, quality).data
+  return { buffer, width: dstW, height: dstH }
 }
 
 /**
  * Downscales a JPEG buffer to a small JPEG buffer (pure JS). Callers pass the
  * max width/quality policy; omitted values keep the replay default.
  */
-function downscaleBuffer(buffer: any, maxWidth?: number, quality?: number) {
+function downscaleBufferDetailed(buffer: any, maxWidth?: number, quality?: number) {
   const jpeg = require('jpeg-js')
   return downscaleShot(
     jpeg,
@@ -159,6 +256,10 @@ function downscaleBuffer(buffer: any, maxWidth?: number, quality?: number) {
     maxWidth || SHOOT_MAX_WIDTH,
     quality || SHOOT_JPEG_QUALITY
   )
+}
+
+function downscaleBuffer(buffer: any, maxWidth?: number, quality?: number) {
+  return downscaleBufferDetailed(buffer, maxWidth, quality).buffer
 }
 
 /**
@@ -327,8 +428,8 @@ async function captureDisplayDataUrl(screen: unknown, opts?: any) {
  * opts: { maxWidth?, quality? }. Returns { ok, path, width, height, method }.
  */
 async function captureWindowToFile(hwnd: unknown, outPath: string, opts?: any) {
-  const id = Math.trunc(Number(hwnd) || 0)
-  if (id <= 0) return { ok: false, error: 'Invalid window handle' }
+  const id = normalizeWindowHandle(hwnd)
+  if (id === null) return { ok: false, error: 'Invalid window handle' }
   const dest = String(outPath || '')
   if (!dest) return { ok: false, error: 'Empty output path' }
   const settings = opts && typeof opts === 'object' ? opts : {}
@@ -346,32 +447,52 @@ async function captureWindowToFile(hwnd: unknown, outPath: string, opts?: any) {
     return { ok: false, error: (res && res.error) || 'Window capture failed' }
   }
   const method = res.method
+  let finalWidth = Number(res.width) || 0
+  let finalHeight = Number(res.height) || 0
   try {
     const fs = require('node:fs')
     const raw = await fs.promises.readFile(dest)
-    const small = downscaleBuffer(raw, settings.maxWidth, settings.quality)
-    await fs.promises.writeFile(dest, small)
+    const small = downscaleBufferDetailed(raw, settings.maxWidth, settings.quality)
+    await fs.promises.writeFile(dest, small.buffer)
+    finalWidth = small.width
+    finalHeight = small.height
   } catch (err: any) {
     return { ok: false, error: `Could not encode the window capture: ${err.message}` }
   }
-  return { ok: true, path: dest, width: res.width, height: res.height, method }
+  return { ok: true, path: dest, width: finalWidth, height: finalHeight, method }
+}
+
+function captureCacheRoot() {
+  const custom = String(process.env.MOMAI_DESKTOP_CACHE_DIR || '').trim()
+  if (custom) return nodePath.resolve(custom)
+  const dataDir = String(process.env.MOMAI_DATA_DIR || '').trim()
+  if (dataDir) return nodePath.join(dataDir, 'extensions', 'momai-desktop', 'tmp')
+  return nodePath.join(nodeOs.tmpdir(), 'momai-desktop-cache')
+}
+
+async function createPrivateCaptureTarget() {
+  const fs = require('node:fs')
+  const base = captureCacheRoot()
+  await fs.promises.mkdir(base, { recursive: true })
+  const dir = await fs.promises.mkdtemp(nodePath.join(base, 'capture-'))
+  const file = nodePath.join(dir, `${nodeCrypto.randomUUID()}.jpg`)
+  return { dir, file }
 }
 
 /**
- * Captures one top-level window as a JPEG data URL (via a temporary file,
- * since the capture script returns the image on disk).
+ * Captures one top-level window as a JPEG data URL (via a private per-call
+ * temporary directory under the extension cache, since the capture script
+ * returns the image on disk).
  * Returns { ok, dataUrl, width, height }.
  */
 async function captureWindowDataUrl(hwnd: unknown, opts?: any) {
   const fs = require('node:fs')
-  const tmp = nodePath.join(
-    nodeOs.tmpdir(),
-    `momai-desktop-window-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.jpg`
-  )
-  const shot = await captureWindowToFile(hwnd, tmp, opts)
-  if (!shot.ok) return shot
+  let temp: any = null
   try {
-    const bytes = await fs.promises.readFile(tmp)
+    temp = await createPrivateCaptureTarget()
+    const shot = await captureWindowToFile(hwnd, temp.file, opts)
+    if (!shot.ok) return shot
+    const bytes = await fs.promises.readFile(temp.file)
     return {
       ok: true,
       dataUrl: `data:image/jpeg;base64,${bytes.toString('base64')}`,
@@ -381,10 +502,12 @@ async function captureWindowDataUrl(hwnd: unknown, opts?: any) {
   } catch (err: any) {
     return { ok: false, error: `Could not read the window capture: ${err.message}` }
   } finally {
-    try {
-      fs.unlinkSync(tmp)
-    } catch {
-      /* best effort */
+    if (temp) {
+      try {
+        await fs.promises.rm(temp.dir, { recursive: true, force: true })
+      } catch {
+        /* best effort */
+      }
     }
   }
 }
@@ -471,4 +594,24 @@ module.exports = {
 module.exports.__internals = {
   resolveDisplayEntry,
   pickDisplayIndexByPoint,
+  normalizeWindowHandle,
+  buildActionPayload,
+  downscaleBufferDetailed,
+  captureCacheRoot,
+  createPrivateCaptureTarget,
+  MAX_PAYLOAD_BYTES,
+  setExecFileForTests: (fn) => {
+    execFileImpl = fn || childProcess.execFile
+  },
+  resetExecFileForTests: () => {
+    execFileImpl = childProcess.execFile
+  },
+  setPlatformForTests: (platform) => {
+    platformOverride = platform || null
+  },
+  resetPlatformForTests: () => {
+    platformOverride = null
+  },
+  getActiveScriptCountForTests: () => activeScripts,
+  getQueuedScriptCountForTests: () => scriptWaiters.length,
 }
