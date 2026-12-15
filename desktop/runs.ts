@@ -328,8 +328,10 @@ function shouldBlockForegroundPolicy(settings: unknown, explicitConsent: unknown
 
 function isAppAllowed(settings: { allowedApps?: unknown[] } | null | undefined, appName?: string) {
   if (!settings || !Array.isArray(settings.allowedApps) || settings.allowedApps.length === 0) return true
-  const norm = String(appName || '').toLowerCase()
-  return settings.allowedApps.some((a) => String(a || '').toLowerCase() === norm)
+  const norm = String(appName || '').trim().toLowerCase()
+  // Fail closed on unknown identity when an allowlist is configured.
+  if (!norm) return false
+  return settings.allowedApps.some((a) => String(a || '').trim().toLowerCase() === norm)
 }
 
 async function emitRunEvent(momai: any, eventType: string, data: any): Promise<void> {

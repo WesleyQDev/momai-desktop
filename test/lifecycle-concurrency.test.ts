@@ -152,7 +152,8 @@ describe('desktop_act guardrails report post-action violations honestly', () => 
     expect(result.instruction).not.toContain('REFUSED')
     expect(result.instruction).toContain('executed via foreground')
     expect(result.instruction).toContain('aborting after')
-    const run = runs.latestActiveRun()
+    const runId = result.structuredResponse?.data?.runId
+    const run = runId ? runs.getRun(runId) : runs.listRuns(1)[0]
     expect(run).toBeTruthy()
     expect(run.steps.some((step: any) => step.kind === 'error' && /executed via foreground/.test(step.label))).toBe(true)
     expect(run.steps.some((step: any) => /refused/i.test(step.label))).toBe(false)
