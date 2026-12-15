@@ -4,19 +4,27 @@
   "private": true,
   "description": "MomAI Desktop: open programs and automate them through the Windows accessibility tree.",
   "type": "commonjs",
+  "packageManager": "pnpm@12.29.0",
+  "engines": {
+    "node": ">=22",
+    "pnpm": ">=12"
+  },
   "scripts": {
     "build": "node build.mjs",
     "watch": "node build.mjs --watch",
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.strict.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.strict.json && tsc --noEmit -p tsconfig.ui.json",
     "typecheck:strict": "tsc --noEmit -p tsconfig.strict.json",
     "typecheck:ui": "tsc --noEmit -p tsconfig.ui.json",
+    "check": "node scripts/check-extension.mjs",
     "package": "node ../package-extension.mjs",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
+    "@vitest/coverage-v8": "^4.1.12",
     "esbuild": "^0.24.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
@@ -26,10 +34,5 @@
   "dependencies": {
     "jpeg-js": "^0.4.4",
     "screenshot-desktop": "^1.15.6"
-  },
-  "pnpm": {
-    "overrides": {
-      "brace-expansion": "^1.1.21"
-    }
   }
 }

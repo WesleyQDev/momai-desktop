@@ -1,22 +1,31 @@
 # Guia de Automação: MomAI Desktop
 
-A extensão MomAI Desktop permite abrir programas, pastas e arquivos no computador local automaticamente em resposta a eventos.
+A extensão MomAI Desktop permite abrir programas, pastas e arquivos no
+computador local em resposta a eventos do Hub de Automações do MomAI.
 
 ## Actions (Ações Executáveis)
 
+A lista de ações vem das ferramentas declaradas no `manifest.json` desta
+extensão: cada ferramenta publicada pode ser invocada pelo hub como
+`<id-da-extensao>.<ferramenta>`. Para o MomAI Desktop, a ação de automação
+suportada é:
+
 1. **`momai-desktop.open_local_item`**
-   - Executa um programa, script ou abre uma pasta/arquivo no Windows.
+   - Executa um programa, script ou abre uma pasta/arquivo no Windows (a
+     mesma ferramenta `open_local_item` do manifest, rota `POST /open`).
    - **Parâmetros**:
-     - `path`: Caminho absoluto do aplicativo ou pasta a ser aberto (ex.: `"C:\\Windows\\System32\\calc.exe"` ou `"C:\\Users\\wesle\\dev"`)
-     - `name` *(opcional)*: Rótulo amigável para exibição nos logs de automação
+     - `path`: caminho absoluto do aplicativo ou pasta a ser aberto
+       (ex.: `"C:\\Windows\\System32\\calc.exe"` ou
+       `"C:\\caminho\\para\\sua-pasta-de-trabalho"`)
+     - `name` *(opcional)*: rótulo amigável para exibição nos logs de automação
 
 ## Exemplos Práticos de Automação
 
 1. **Abrir pasta de trabalho ou aplicativo ao iniciar o dia**:
    - **Trigger**: `time.cron` (ex.: `{ "cron": "0 9 * * 1-5" }` — 09:00 de segunda a sexta)
     - **Ação**: `momai-desktop.open_local_item`
-     - `path`: `"C:\\Users\\wesle\\dev"`
-     - `name`: `"Workspace Dev"`
+     - `path`: `"C:\\caminho\\para\\sua-pasta-de-trabalho"`
+     - `name`: `"Pasta de trabalho"`
 
 ## Modelo Se-em-lista (Hub de Automações)
 

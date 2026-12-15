@@ -9,8 +9,8 @@ MomAI Desktop permet à votre assistant d'ouvrir des programmes, des dossiers et
 - Cliquer sur un bouton ou remplir un champ par son nom. Par exemple : « clique sur Enregistrer ».
 - Voir chaque étape de l'automatisation dans une carte du chat et la chronologie complète sur la page de l'extension.
 - Faire une capture de l'écran actuel, d'un autre moniteur ou d'une fenêtre. L'image devient un fichier et n'apparaît dans le chat que lorsque vous la demandez. Vous pouvez la montrer, la garder ou la joindre à un e-mail.
-- Si plusieurs programmes ont un nom proche, MomAI demande lequel ouvrir.
-- Choisir les applications autorisées, approuver chaque clic et arrêter l'automatisation à tout moment.
+- Si plusieurs programmes ont un nom proche, MomAI ouvre la meilleure correspondance et ne demande que lorsqu'il y a une vraie ambiguïté.
+- Choisir les applications autorisées, exiger une validation avant que MomAI prenne le contrôle de l'écran et arrêter l'automatisation à tout moment.
 
 ## Exemples
 

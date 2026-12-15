@@ -1,0 +1,10 @@
+# pnpm 12 no longer reads settings from the `pnpm` field of package.json
+# (such a field makes `pnpm run` abort with ERR_PNPM_VERIFY_DEPS_BEFORE_RUN).
+# Project settings live here instead; see https://pnpm.io/configuring
+overrides:
+  brace-expansion: ^1.1.21
+
+# pnpm 12 blocks dependency build scripts by default; esbuild needs its
+# postinstall to link the platform binary used by build.mjs.
+allowBuilds:
+  esbuild: true

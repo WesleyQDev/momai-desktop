@@ -9,8 +9,8 @@ MomAI Desktop deja que el asistente abra programas, carpetas y archivos en tu co
 - Hacer clic en un botón o rellenar un campo por su nombre. Por ejemplo: "haz clic en Guardar".
 - Ver cada paso de la automatización en una tarjeta del chat y la línea de tiempo completa en la página de la extensión.
 - Hacer una captura de la pantalla actual, de otro monitor o de una ventana. La imagen se guarda como archivo y solo aparece en el chat cuando la pides. Puedes mostrarla, guardarla o adjuntarla a un correo.
-- Si hay más de un programa con un nombre parecido, MomAI pregunta cuál abrir.
-- Elegir qué apps pueden abrirse, aprobar cada clic y detener la automatización cuando quieras.
+- Si hay más de un programa con un nombre parecido, MomAI abre la mejor coincidencia y solo pregunta cuando hay ambigüedad real.
+- Elegir qué apps pueden abrirse, exigir aprobación antes de que MomAI tome el control de la pantalla y detener la automatización cuando quieras.
 
 ## Ejemplos
 

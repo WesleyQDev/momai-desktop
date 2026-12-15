@@ -4,7 +4,7 @@
 // go through host-owned SQLite over IPC (isolated per dev mode) instead of
 // JSON files in the shared extensions directory.
 
-function codedError(code, message) {
+function codedError(code: string, message: string) {
   const err: any = new Error(message)
   err.code = code
   return err
@@ -12,9 +12,9 @@ function codedError(code, message) {
 
 function createIpcDesktopStorage({ send, onResponse, storageDir, timeoutMs = 30000 }: any = {}) {
   let seq = 0
-  const pending = new Map()
+  const pending = new Map<string, { resolve: (value: any) => void; reject: (err: any) => void; timer: any }>()
 
-  onResponse((msg) => {
+  onResponse((msg: any) => {
     if (!msg || msg.type !== 'storage-response' || !msg.requestId) return
     const entry = pending.get(msg.requestId)
     if (!entry) return
@@ -28,7 +28,7 @@ function createIpcDesktopStorage({ send, onResponse, storageDir, timeoutMs = 300
     entry.resolve(result.value)
   })
 
-  function call(method, args) {
+  function call(method: string, args: any[]): Promise<any> {
     return new Promise((resolve, reject) => {
       const requestId = 'desktop-' + Date.now() + '.' + seq++
       const timer = setTimeout(() => {
@@ -47,8 +47,8 @@ function createIpcDesktopStorage({ send, onResponse, storageDir, timeoutMs = 300
     })
   }
 
-  function area(prefix, methods) {
-    return Object.fromEntries(methods.map((name) => [name, (...args) => call(prefix + '.' + name, args)]))
+  function area(prefix: string, methods: string[]) {
+    return Object.fromEntries(methods.map((name: string) => [name, (...args: any[]) => call(prefix + '.' + name, args)]))
   }
 
   const storageMethods = area('storage', ['get', 'set', 'getMany', 'setMany', 'delete', 'listKeys', 'migrate'])
@@ -56,12 +56,12 @@ function createIpcDesktopStorage({ send, onResponse, storageDir, timeoutMs = 300
     storage: {
       storageDir,
       get: storageMethods.get,
-      set: async (key, value, opts) => {
+      set: async (key: string, value: any, opts?: any) => {
         await call('storage.set', opts === undefined ? [key, value] : [key, value, opts])
       },
       getMany: storageMethods.getMany,
       setMany: storageMethods.setMany,
-      delete: async (key, opts) => {
+      delete: async (key: string, opts?: any) => {
         await call('storage.delete', opts === undefined ? [key] : [key, opts])
       },
       listKeys: storageMethods.listKeys,

@@ -1,4 +1,13 @@
 {
   "name": "MomAI Desktop",
-  "description": "Open programs and automate tasks: MomAI sees the on-screen buttons and shows every step."
+  "description": "Open programs and automate tasks: MomAI sees the on-screen buttons and shows every step.",
+  "category": "utility",
+  "tags": [
+    "launcher",
+    "programs",
+    "folders",
+    "desktop",
+    "automation",
+    "accessibility"
+  ]
 }
