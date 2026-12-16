@@ -30,6 +30,77 @@ Import-MomaiUiaNative
 
 $script:boundStale = $false
 $script:bindHwnd = 0
+$script:userGuardStarted = $false
+$script:userGuardStopped = $false
+$script:userGuardRequired = $false
+$script:userInterrupted = $false
+
+function Start-ActionInputGuard {
+  if ($script:userGuardStarted) { return }
+  $script:userGuardStarted = Start-UiaInputGuard
+  $script:userGuardStopped = $false
+  $script:userInterrupted = $false
+}
+
+function Stop-ActionInputGuard {
+  if (-not $script:userGuardStarted -or $script:userGuardStopped) {
+    return $script:userInterrupted
+  }
+  $script:userGuardStopped = $true
+  $was = Stop-UiaInputGuard
+  if ($was) { $script:userInterrupted = $true }
+  return $script:userInterrupted
+}
+
+function Test-ActionInterrupted {
+  if ($script:userInterrupted) { return $true }
+  return (Test-UiaUserInput)
+}
+
+function Assert-NoUserInput {
+  $script:userGuardRequired = $true
+  if (-not $script:userGuardStarted) {
+    throw 'user_guard_unavailable: user input preemption guard could not start; refusing foreground input.'
+  }
+  if (Test-ActionInterrupted) {
+    $script:userInterrupted = $true
+    throw 'user_interrupted: user input detected; stopped immediately and left control with the user.'
+  }
+}
+
+function Assert-ActionTarget {
+  param($TargetHwnd)
+  Assert-NoUserInput
+  if ($null -ne $TargetHwnd -and [IntPtr]$TargetHwnd -ne [IntPtr]::Zero) {
+    $fg = [IntPtr]::Zero
+    try { $fg = [Win32Input]::GetForegroundWindow() } catch {}
+    if (-not (Test-HwndRelation $fg ([IntPtr]$TargetHwnd))) {
+      $script:userInterrupted = $true
+      throw 'user_interrupted: target window lost the foreground; stopped immediately and left focus with the user.'
+    }
+  }
+}
+
+function Send-TextPreemptible {
+  param([string]$Text, $TargetHwnd)
+  $s = [string]$Text
+  if (-not $s) { return }
+  $chunks = @(Get-UiaTextChunks $s 24)
+  foreach ($chunk in $chunks) {
+    Assert-ActionTarget -TargetHwnd $TargetHwnd
+    [System.Windows.Forms.SendKeys]::SendWait((ConvertTo-SendKeysLiteral $chunk))
+  }
+  Assert-ActionTarget -TargetHwnd $TargetHwnd
+}
+
+function Restore-InputContextIfSafe {
+  param($Context)
+  if (Test-ActionInterrupted) {
+    $script:userInterrupted = $true
+    return $false
+  }
+  return (Restore-InputContext $Context)
+}
 
 function New-UiaFailure {
   param([string]$Code, [string]$Message, [switch]$BoundStale)
@@ -268,6 +339,10 @@ function Get-WindowHwnd {
 
 function Invoke-Click {
   param($Element, [bool]$NoForeground, [string]$NoForegroundError)
+  if (Test-ActionInterrupted) {
+    $script:userInterrupted = $true
+    throw 'user_interrupted: user input detected before acting; stopped without touching input.'
+  }
   try {
     $pat = $null
     if ($Element.TryGetCurrentPattern(
@@ -296,20 +371,22 @@ function Invoke-Click {
   # disturb focus, never for the pattern paths above. The previous cursor
   # and foreground window are restored right after the click.
   if ($NoForeground) { throw $NoForegroundError }
+  Assert-NoUserInput
   $savedCtx = Save-InputContext
   $targetHwnd = Focus-Window $Element
   if ($targetHwnd -eq [IntPtr]::Zero) {
-    Restore-InputContext $savedCtx | Out-Null
+    Restore-InputContextIfSafe $savedCtx | Out-Null
     throw 'background_occluded: could not identify the target window handle for clicking. Take a new desktop_snapshot and retry.'
   }
-  try { Assert-BoundWindowMatches $targetHwnd } catch { Restore-InputContext $savedCtx | Out-Null; throw }
+  try { Assert-BoundWindowMatches $targetHwnd } catch { Restore-InputContextIfSafe $savedCtx | Out-Null; throw }
   try { $Element.SetFocus() } catch {}
   Start-Sleep -Milliseconds 100
-  try { Assert-TargetForeground $targetHwnd }
-  catch { Restore-InputContext $savedCtx | Out-Null; throw }
+  try { Assert-ActionTarget -TargetHwnd $targetHwnd }
+  catch { Restore-InputContextIfSafe $savedCtx | Out-Null; throw }
   $r = $Element.Current.BoundingRectangle
   $cx = [int]($r.X + $r.Width / 2)
   $cy = [int]($r.Y + $r.Height / 2)
+  Assert-ActionTarget -TargetHwnd $targetHwnd
   [Win32Input]::SetCursorPos($cx, $cy) | Out-Null
   Start-Sleep -Milliseconds 60
   [Win32Input]::mouse_event(
@@ -317,12 +394,16 @@ function Invoke-Click {
   Start-Sleep -Milliseconds 40
   [Win32Input]::mouse_event(
     [Win32Input]::MOUSEEVENTF_LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
-  $restored = Restore-InputContext $savedCtx
+  $restored = Restore-InputContextIfSafe $savedCtx
   return @{ method = 'mouse'; delivery = 'foreground'; restored = [bool]$restored }
 }
 
 function Invoke-Type {
   param($Element, [string]$Text, [bool]$Submit, [bool]$NoForeground, [string]$NoForegroundError)
+  if (Test-ActionInterrupted) {
+    $script:userInterrupted = $true
+    throw 'user_interrupted: user input detected before acting; stopped without touching input.'
+  }
   $pat = $null
   $hasValue = $false
   try {
@@ -339,6 +420,7 @@ function Invoke-Type {
       } catch {
         # Some providers need focus before accepting a value.
         if ($NoForeground) { throw $NoForegroundError }
+        Assert-NoUserInput
         $savedFocusCtx = Save-InputContext
         $targetHwnd = Focus-Window $Element
         if ($targetHwnd -eq [IntPtr]::Zero) {
@@ -347,7 +429,7 @@ function Invoke-Type {
         Assert-BoundWindowMatches $targetHwnd
         try { $Element.SetFocus() } catch {}
         Start-Sleep -Milliseconds 100
-        Assert-TargetForeground $targetHwnd
+        Assert-ActionTarget -TargetHwnd $targetHwnd
         $pat.SetValue([string]$Text)
         $valueSet = $true
       }
@@ -355,6 +437,7 @@ function Invoke-Type {
         $delivery = 'background'
         if ($null -ne $savedFocusCtx) { $delivery = 'foreground' }
         if ($Submit) {
+          Assert-NoUserInput
           Start-Sleep -Milliseconds 80
           $submitHwnd = Get-WindowHwnd $Element
           $submitFg = [IntPtr]::Zero
@@ -362,7 +445,7 @@ function Invoke-Type {
           if ($submitHwnd -eq [IntPtr]::Zero) {
             throw 'background_occluded: could not identify the target window handle for submit. Take a new desktop_snapshot and retry.'
           }
-          if ($submitFg -ne $submitHwnd) {
+          if (-not (Test-HwndRelation $submitFg $submitHwnd)) {
             if ($NoForeground) { throw $NoForegroundError }
             $savedSubmitCtx = $savedFocusCtx
             $ownsSubmitCtx = $false
@@ -378,44 +461,191 @@ function Invoke-Type {
               Assert-BoundWindowMatches $focusHwnd
               try { $Element.SetFocus() } catch {}
               Start-Sleep -Milliseconds 100
-              Assert-TargetForeground $focusHwnd
+              Assert-ActionTarget -TargetHwnd $focusHwnd
+              Assert-ActionTarget -TargetHwnd $focusHwnd
               [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-              $submitRestored = Restore-InputContext $savedSubmitCtx
+              $submitRestored = Restore-InputContextIfSafe $savedSubmitCtx
             } finally {
-              if ($ownsSubmitCtx) { Restore-InputContext $savedSubmitCtx | Out-Null }
+              if ($ownsSubmitCtx) { Restore-InputContextIfSafe $savedSubmitCtx | Out-Null }
             }
             return @{ method = 'value-submit'; delivery = 'foreground'; restored = [bool]$submitRestored }
           }
           if ($NoForeground) { throw $NoForegroundError }
+          Assert-ActionTarget -TargetHwnd $submitHwnd
+          Assert-ActionTarget -TargetHwnd $submitHwnd
           [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
         }
         return @{ method = 'value'; delivery = $delivery }
       }
     } finally {
-      if ($null -ne $savedFocusCtx) { Restore-InputContext $savedFocusCtx | Out-Null }
+      if ($null -ne $savedFocusCtx) { Restore-InputContextIfSafe $savedFocusCtx | Out-Null }
     }
   }
   # Keystroke fallback needs focus on the right window. It only runs when the
   # ValuePattern was absent or never set a value (no retyping after submit).
   if ($NoForeground) { throw $NoForegroundError }
+  Assert-NoUserInput
   $savedCtx = Save-InputContext
   $targetHwnd = Focus-Window $Element
   if ($targetHwnd -eq [IntPtr]::Zero) {
-    Restore-InputContext $savedCtx | Out-Null
+    Restore-InputContextIfSafe $savedCtx | Out-Null
     throw 'background_occluded: could not identify the target window handle for typing. Take a new desktop_snapshot and retry.'
   }
-  try { Assert-BoundWindowMatches $targetHwnd } catch { Restore-InputContext $savedCtx | Out-Null; throw }
+  try { Assert-BoundWindowMatches $targetHwnd } catch { Restore-InputContextIfSafe $savedCtx | Out-Null; throw }
   try { $Element.SetFocus() } catch {}
   Start-Sleep -Milliseconds 120
-  try { Assert-TargetForeground $targetHwnd }
-  catch { Restore-InputContext $savedCtx | Out-Null; throw }
-  [System.Windows.Forms.SendKeys]::SendWait((ConvertTo-SendKeysLiteral ([string]$Text)))
+  try { Assert-ActionTarget -TargetHwnd $targetHwnd }
+  catch { Restore-InputContextIfSafe $savedCtx | Out-Null; throw }
+  Send-TextPreemptible -Text ([string]$Text) -TargetHwnd $targetHwnd
   if ($Submit) {
+    Assert-ActionTarget -TargetHwnd $targetHwnd
     Start-Sleep -Milliseconds 80
+    Assert-ActionTarget -TargetHwnd $targetHwnd
     [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
   }
-  $restored = Restore-InputContext $savedCtx
+  $restored = Restore-InputContextIfSafe $savedCtx
   return @{ method = 'sendkeys'; delivery = 'foreground'; restored = [bool]$restored }
+}
+
+function Invoke-Paste {
+  param($Element, $Rect, $TargetHwnd, [string]$Text, [string]$App, [bool]$NoForeground, [string]$NoForegroundError, [bool]$Verify)
+  if ($NoForeground) { throw $NoForegroundError }
+  if (-not $Text) { throw 'invalid_payload: Empty paste text' }
+  Assert-NoUserInput
+  $savedCtx = Save-InputContext
+  $savedText = ''
+  $hadText = $false
+  try {
+    try {
+      if ([System.Windows.Forms.Clipboard]::ContainsText()) {
+        $savedText = [string][System.Windows.Forms.Clipboard]::GetText()
+        $hadText = $true
+      }
+    } catch {}
+    $hwnd = [IntPtr]::Zero
+    $center = $null
+    if ($null -ne $Element) {
+      $control = ''
+      try { $control = Get-ControlKey $Element } catch {}
+      if ($control -eq 'edit' -and ([string]$Text -match "[\t\r\n]")) {
+        throw 'unsupported_target: text with tabs or newlines cannot be typed into a single-line Edit field; target a grid cell (DataItem) or a multiline field (Document).'
+      }
+      $hwnd = Focus-Window $Element
+      if ($hwnd -eq [IntPtr]::Zero) { $hwnd = Get-WindowHwnd $Element }
+      if ($hwnd -eq [IntPtr]::Zero) {
+        throw 'background_occluded: could not identify the target window handle for pasting. Take a new desktop_snapshot and retry.'
+      }
+      Assert-BoundWindowMatches $hwnd
+      if ($control -eq 'dataitem' -or $control -eq 'listitem') {
+        $r = $Element.Current.BoundingRectangle
+        $center = @{ x = [int]($r.X + $r.Width / 2); y = [int]($r.Y + $r.Height / 2) }
+      } else {
+        try { $Element.SetFocus() } catch {}
+        Start-Sleep -Milliseconds 100
+      }
+    } else {
+      $hwnd = [IntPtr][long]$TargetHwnd
+      if ($hwnd -eq [IntPtr]::Zero) {
+        throw 'background_occluded: could not identify the target window handle for pasting. Take a new desktop_snapshot and retry.'
+      }
+      if (-not [Win32Input]::IsWindow($hwnd)) {
+        $script:boundStale = $true
+        throw 'window_gone: the bound window no longer exists.'
+      }
+      $center = Assert-RectTarget $hwnd $Rect
+      Assert-ForegroundApp $App $hwnd
+    }
+    if ($null -ne $center) {
+      Assert-ActionTarget -TargetHwnd $hwnd
+      [Win32Input]::SetCursorPos($center.x, $center.y) | Out-Null
+      Start-Sleep -Milliseconds 60
+      Assert-ActionTarget -TargetHwnd $hwnd
+      [Win32Input]::mouse_event(
+        [Win32Input]::MOUSEEVENTF_LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero)
+      Start-Sleep -Milliseconds 40
+      [Win32Input]::mouse_event(
+        [Win32Input]::MOUSEEVENTF_LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
+      Start-Sleep -Milliseconds 150
+    }
+    $setOk = $false
+    for ($i = 0; $i -lt 8 -and -not $setOk; $i++) {
+      Assert-ActionTarget -TargetHwnd $hwnd
+      try {
+        [System.Windows.Forms.Clipboard]::SetText([string]$Text)
+        $setOk = $true
+      } catch {
+        Start-Sleep -Milliseconds 40
+      }
+    }
+    if (-not $setOk) { throw 'clipboard_unavailable: could not write text to the clipboard.' }
+    Start-Sleep -Milliseconds 80
+    Assert-ActionTarget -TargetHwnd $hwnd
+    [System.Windows.Forms.SendKeys]::SendWait('^v')
+    Start-Sleep -Milliseconds 350
+    Assert-ActionTarget -TargetHwnd $hwnd
+    $verified = $false
+    $verifiedLength = 0
+    if ($Verify) {
+      [System.Windows.Forms.SendKeys]::SendWait('^c')
+      $copied = ''
+      for ($i = 0; $i -lt 10 -and -not $copied; $i++) {
+        Start-Sleep -Milliseconds 60
+        Assert-ActionTarget -TargetHwnd $hwnd
+        try {
+          if ([System.Windows.Forms.Clipboard]::ContainsText()) {
+            $candidate = [string][System.Windows.Forms.Clipboard]::GetText()
+            if ($candidate -and $candidate.Trim() -ne '') { $copied = $candidate }
+          }
+        } catch {}
+      }
+      $verifiedLength = $copied.Length
+      $normIn = ([string]$Text).Replace("`r`n", "`n").Replace("`r", "`n").Trim()
+      $normOut = $copied.Replace("`r`n", "`n").Replace("`r", "`n").Trim()
+      $inLines = @($normIn -split "`n" | Where-Object { $_.Trim() -ne '' })
+      $outLines = @($normOut -split "`n" | Where-Object { $_.Trim() -ne '' })
+      $inCols = 0
+      foreach ($line in $inLines) {
+        $n = @($line -split "`t").Count
+        if ($n -gt $inCols) { $inCols = $n }
+      }
+      $outCols = 0
+      foreach ($line in $outLines) {
+        $n = @($line -split "`t").Count
+        if ($n -gt $outCols) { $outCols = $n }
+      }
+      $exact = ($normOut -ne '' -and $normOut -eq $normIn)
+      $shapeOk = ($inLines.Count -gt 0 -and $outLines.Count -eq $inLines.Count -and $outCols -eq $inCols)
+      $verified = ($exact -or $shapeOk)
+    }
+    $clipboardRestored = $false
+    try {
+      if ($hadText) {
+        [System.Windows.Forms.Clipboard]::SetText($savedText) | Out-Null
+      } else {
+        [System.Windows.Forms.Clipboard]::Clear() | Out-Null
+      }
+      $clipboardRestored = $true
+    } catch {}
+    $restored = Restore-InputContextIfSafe $savedCtx
+    return @{
+      method = 'clipboard-paste'
+      delivery = 'foreground'
+      restored = [bool]$restored
+      clipboardRestored = [bool]$clipboardRestored
+      pasteVerified = [bool]$verified
+      verifiedLength = [int]$verifiedLength
+    }
+  } catch {
+    try {
+      if ($hadText) {
+        [System.Windows.Forms.Clipboard]::SetText($savedText) | Out-Null
+      } else {
+        [System.Windows.Forms.Clipboard]::Clear() | Out-Null
+      }
+    } catch {}
+    if (-not (Test-ActionInterrupted)) { Restore-InputContextIfSafe $savedCtx | Out-Null }
+    throw
+  }
 }
 
 try {
@@ -476,6 +706,19 @@ try {
   # request; the message avoids focus-smell words so no refocus is tried.
   $noForeground = [bool]$payload.backgroundOnly
   $noForegroundError = 'background_unavailable: this action needs mouse or keystrokes, which the guardrails forbid.'
+
+  Start-ActionInputGuard
+  $expectedInputTick = 0
+  if ($null -ne $payload.expectedLastInputTick) {
+    try { $expectedInputTick = [long]$payload.expectedLastInputTick } catch { $expectedInputTick = 0 }
+  }
+  if ($expectedInputTick -gt 0) {
+    $currentInputTick = Get-UiaLastInputTick
+    if ($currentInputTick -gt 0 -and $currentInputTick -ne $expectedInputTick) {
+      $script:userInterrupted = $true
+      throw 'user_interrupted: user input detected between actions; stopped before touching input.'
+    }
+  }
 
   $postTree = $null
   $root = [System.Windows.Automation.AutomationElement]::RootElement
@@ -602,20 +845,23 @@ try {
     if ($noForeground) { throw $noForegroundError }
     $searchText = [string]$payload.text
     if (-not $searchText) { throw 'invalid_payload: Empty search text' }
+    Assert-NoUserInput
     $savedCtx = Save-InputContext
     [System.Windows.Forms.SendKeys]::SendWait('^{ESC}')
     Start-Sleep -Milliseconds 700
-    [System.Windows.Forms.SendKeys]::SendWait((ConvertTo-SendKeysLiteral $searchText))
+    Assert-NoUserInput
+    Send-TextPreemptible -Text $searchText
     Start-Sleep -Milliseconds 1200
+    Assert-NoUserInput
     [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
     Start-Sleep -Milliseconds 1000
-    $restored = Restore-InputContext $savedCtx
+    $restored = Restore-InputContextIfSafe $savedCtx
     $info = @{ method = 'winsearch'; delivery = 'foreground'; restored = [bool]$restored }
   } elseif ($action -eq 'gotourl') {
     # Element-free navigation: Ctrl+L focuses the address bar in any
-    # browser (no locale-fragile name lookup), then the already-escaped
-    # address is typed and confirmed. Requires a verifiable bound window
-    # handle; never types into whatever happens to be focused.
+    # browser (no locale-fragile name lookup), then the address is typed and
+    # confirmed. Requires a verifiable bound window handle; never types into
+    # whatever happens to be focused.
     if ($noForeground) { throw $noForegroundError }
     $gotoText = [string]$payload.text
     if (-not $gotoText) { throw 'invalid_payload: Empty URL' }
@@ -634,6 +880,7 @@ try {
       throw 'window_gone: the bound window no longer exists.'
     }
     $actionRoot = $probe
+    Assert-NoUserInput
     try {
       if ([Win32Input]::IsIconic($gh)) {
         [Win32Input]::ShowWindow($gh, 9) | Out-Null
@@ -642,11 +889,14 @@ try {
       [Win32Input]::SetForegroundWindow($gh) | Out-Null
       Start-Sleep -Milliseconds 250
     } catch {}
+    Assert-NoUserInput
     Assert-ForegroundApp ([string]$payload.app) $gh
     [System.Windows.Forms.SendKeys]::SendWait('^l')
     Start-Sleep -Milliseconds 600
-    [System.Windows.Forms.SendKeys]::SendWait($gotoText)
+    Assert-ActionTarget -TargetHwnd $gh
+    Send-TextPreemptible -Text $gotoText -TargetHwnd $gh
     Start-Sleep -Milliseconds 300
+    Assert-ActionTarget -TargetHwnd $gh
     [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
     $info = @{ method = 'gotourl'; delivery = 'foreground' }
   } elseif ($action -eq 'focuswindow') {
@@ -667,13 +917,15 @@ try {
       throw 'window_gone: the bound window no longer exists.'
     }
     $actionRoot = $probe
+    Assert-NoUserInput
     Activate-TargetWindow $fh
-    Assert-TargetForeground $fh
+    Assert-ActionTarget -TargetHwnd $fh
     $info = @{ method = 'focus'; delivery = 'foreground'; restored = $false }
   } elseif ($null -ne $rectFallback -and ($action -eq 'invoke' -or $action -eq 'click')) {
     if ($noForeground) { throw $noForegroundError }
     $center = Assert-RectTarget $bindHwnd $rectFallback
     Assert-ForegroundApp ([string]$payload.app) $bindHwnd
+    Assert-NoUserInput
     $savedCtx = Save-InputContext
     $cx = $center.x
     $cy = $center.y
@@ -684,60 +936,80 @@ try {
     Start-Sleep -Milliseconds 40
     [Win32Input]::mouse_event(
       [Win32Input]::MOUSEEVENTF_LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
-    $restored = Restore-InputContext $savedCtx
+    $restored = Restore-InputContextIfSafe $savedCtx
     $info = @{ method = 'mouse-rect'; delivery = 'foreground'; restored = [bool]$restored }
   } elseif ($null -ne $rectFallback) {
     if ($noForeground) { throw $noForegroundError }
-    $center = Assert-RectTarget $bindHwnd $rectFallback
-    Assert-ForegroundApp ([string]$payload.app) $bindHwnd
-    # Focus the field with a click, then type into the verified foreground window.
-    $savedCtx = Save-InputContext
-    $cx = $center.x
-    $cy = $center.y
-    [Win32Input]::SetCursorPos($cx, $cy) | Out-Null
-    Start-Sleep -Milliseconds 60
-    [Win32Input]::mouse_event(
-      [Win32Input]::MOUSEEVENTF_LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 40
-    [Win32Input]::mouse_event(
-      [Win32Input]::MOUSEEVENTF_LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 150
-    if ($action -eq 'press') {
-      [System.Windows.Forms.SendKeys]::SendWait([string]$payload.key)
+    if ($action -eq 'paste') {
+      $info = Invoke-Paste $null $rectFallback $bindHwnd ([string]$payload.text) ([string]$payload.app) $noForeground $noForegroundError ([bool]$payload.verifyPaste)
     } else {
-      [System.Windows.Forms.SendKeys]::SendWait((ConvertTo-SendKeysLiteral ([string]$payload.text)))
-      if ([bool]$payload.submit) {
-        Start-Sleep -Milliseconds 80
-        [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+      $center = Assert-RectTarget $bindHwnd $rectFallback
+      Assert-ForegroundApp ([string]$payload.app) $bindHwnd
+      # Focus the field with a click, then type into the verified foreground window.
+      Assert-NoUserInput
+      $savedCtx = Save-InputContext
+      $cx = $center.x
+      $cy = $center.y
+      [Win32Input]::SetCursorPos($cx, $cy) | Out-Null
+      Start-Sleep -Milliseconds 60
+      [Win32Input]::mouse_event(
+        [Win32Input]::MOUSEEVENTF_LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero)
+      Start-Sleep -Milliseconds 40
+      [Win32Input]::mouse_event(
+        [Win32Input]::MOUSEEVENTF_LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
+      Start-Sleep -Milliseconds 150
+      Assert-ActionTarget -TargetHwnd $bindHwnd
+      if ($action -eq 'press') {
+        Assert-ActionTarget -TargetHwnd $bindHwnd
+        [System.Windows.Forms.SendKeys]::SendWait([string]$payload.key)
+      } else {
+        Send-TextPreemptible -Text ([string]$payload.text) -TargetHwnd $bindHwnd
+        if ([bool]$payload.submit) {
+          Assert-ActionTarget -TargetHwnd $bindHwnd
+          Start-Sleep -Milliseconds 80
+          Assert-ActionTarget -TargetHwnd $bindHwnd
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+        }
       }
+      $restored = Restore-InputContextIfSafe $savedCtx
+      $info = @{ method = 'sendkeys-rect'; delivery = 'foreground'; restored = [bool]$restored }
     }
-    $restored = Restore-InputContext $savedCtx
-    $info = @{ method = 'sendkeys-rect'; delivery = 'foreground'; restored = [bool]$restored }
   } else {
     switch ($action) {
       'invoke'   { $info = Invoke-Click $el $noForeground $noForegroundError }
       'click'    { $info = Invoke-Click $el $noForeground $noForegroundError }
       'setvalue' { $info = Invoke-Type $el ([string]$payload.text) ([bool]$payload.submit) $noForeground $noForegroundError }
       'sendkeys' { $info = Invoke-Type $el ([string]$payload.text) ([bool]$payload.submit) $noForeground $noForegroundError }
+      'paste'    { $info = Invoke-Paste $el $null $bindHwnd ([string]$payload.text) ([string]$payload.app) $noForeground $noForegroundError ([bool]$payload.verifyPaste) }
       'press' {
         if ($noForeground) { throw $noForegroundError }
+        Assert-NoUserInput
         $savedCtx = Save-InputContext
         $targetHwnd = Focus-Window $el
         if ($targetHwnd -eq [IntPtr]::Zero) {
-          Restore-InputContext $savedCtx | Out-Null
+          Restore-InputContextIfSafe $savedCtx | Out-Null
           throw 'background_occluded: could not identify the target window handle for pressing. Take a new desktop_snapshot and retry.'
         }
-        try { Assert-BoundWindowMatches $targetHwnd } catch { Restore-InputContext $savedCtx | Out-Null; throw }
+        try { Assert-BoundWindowMatches $targetHwnd } catch { Restore-InputContextIfSafe $savedCtx | Out-Null; throw }
         try { $el.SetFocus() } catch {}
         Start-Sleep -Milliseconds 100
-        try { Assert-TargetForeground $targetHwnd }
-        catch { Restore-InputContext $savedCtx | Out-Null; throw }
+        try { Assert-ActionTarget -TargetHwnd $targetHwnd }
+        catch { Restore-InputContextIfSafe $savedCtx | Out-Null; throw }
+        Assert-ActionTarget -TargetHwnd $targetHwnd
         [System.Windows.Forms.SendKeys]::SendWait([string]$payload.key)
-        $restored = Restore-InputContext $savedCtx
+        $restored = Restore-InputContextIfSafe $savedCtx
         $info = @{ method = 'sendkeys'; delivery = 'foreground'; restored = [bool]$restored }
       }
       default { throw "invalid_payload: Acao desconhecida: $action" }
     }
+  }
+
+  $actionInputTick = Get-UiaLastInputTick
+  $interruptedAfterAction = Test-ActionInterrupted
+  if (Stop-ActionInputGuard) { $interruptedAfterAction = $true }
+  if ($interruptedAfterAction) {
+    $script:userInterrupted = $true
+    throw 'user_interrupted: user input detected during the action; stopped immediately and left control with the user.'
   }
 
   if ($returnTree -or $findMode) {
@@ -764,16 +1036,19 @@ try {
   }
 
   $output = @{
-    ok         = $true
-    action     = $action
-    method     = [string]$info.method
-    delivery   = [string]$info.delivery
-    name       = $name
-    hwnd       = 0
-    boundStale = [bool]$script:boundStale
+    ok            = $true
+    action        = $action
+    method        = [string]$info.method
+    delivery      = [string]$info.delivery
+    name          = $name
+    hwnd          = 0
+    boundStale    = [bool]$script:boundStale
+    lastInputTick = [long]$actionInputTick
   }
   if ($null -ne $postTree -and $postTree.hwnd) { $output.hwnd = [long]$postTree.hwnd }
   if ($null -ne $info.restored) { $output.restored = [bool]$info.restored }
+  if ($null -ne $info.pasteVerified) { $output.pasteVerified = [bool]$info.pasteVerified }
+  if ($null -ne $info.verifiedLength) { $output.verifiedLength = [int]$info.verifiedLength }
   if ($null -ne $postTree) {
     $output.nodes = $postTree.nodes
     $output.windowTitle = $postTree.windowTitle
@@ -786,10 +1061,30 @@ try {
 } catch {
   $rawMessage = [string]$_.Exception.Message
   $err = Get-UiaErrorCode $rawMessage
-  @{
-    ok         = $false
-    errorCode  = [string]$err.code
-    error      = $rawMessage
-    boundStale = [bool]$script:boundStale
-  } | ConvertTo-Json -Compress
+  $interrupted = Test-ActionInterrupted
+  if (Stop-ActionInputGuard) { $interrupted = $true }
+  if ($script:userInterrupted -or $err.code -eq 'user_interrupted') {
+    $script:userInterrupted = $true
+    if ($err.code -ne 'user_interrupted') {
+      $rawMessage = 'user_interrupted: user input detected; stopped immediately and left control with the user.'
+    }
+    @{
+      ok            = $false
+      errorCode     = 'user_interrupted'
+      error         = $rawMessage
+      boundStale    = [bool]$script:boundStale
+      interrupted   = $true
+      lastInputTick = (Get-UiaLastInputTick)
+    } | ConvertTo-Json -Compress
+  } else {
+    @{
+      ok            = $false
+      errorCode     = [string]$err.code
+      error         = $rawMessage
+      boundStale    = [bool]$script:boundStale
+      lastInputTick = (Get-UiaLastInputTick)
+    } | ConvertTo-Json -Compress
+  }
+} finally {
+  Stop-ActionInputGuard | Out-Null
 }

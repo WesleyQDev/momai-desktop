@@ -123,7 +123,7 @@ afterEach(() => {
 })
 
 describe('execute-level desktop tool handlers (registry dispatch)', () => {
-  it('handles run inspection, frames, settings, turn card and stop_run per tool', async () => {
+  it('handles run inspection, frames, settings and stop_run per tool', async () => {
     const momai = makeMomai()
     await configure(momai, { allowedApps: ['notepad'], recordVisuals: true })
     const run = runs.createRun('inspect me')
@@ -144,10 +144,6 @@ describe('execute-level desktop tool handlers (registry dispatch)', () => {
 
     const settings = await runtime.execute({ toolName: 'desktop_settings', args: {}, content: '', momai })
     expect(JSON.parse(settings.instruction).settings.allowedApps).toEqual(['notepad'])
-
-    const card = await runtime.execute({ toolName: 'desktop_turn_card', args: {}, content: '', momai })
-    expect(card.structuredResponse.type).toBe('momai-desktop-run')
-    expect(card.structuredResponse.data.runId).toBe(run.id)
 
     const stopped = await runtime.execute({ toolName: 'desktop_stop_run', args: { runId: run.id }, content: '', momai })
     expect(JSON.parse(stopped.instruction).status).toBe('stopped')

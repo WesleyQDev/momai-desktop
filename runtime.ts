@@ -2170,8 +2170,55 @@ function shouldRefocusWindow(boundHwnd: unknown, lastError: unknown): boolean {
   if (!normalizeHwnd(boundHwnd)) return false
   const msg = String(lastError || '')
   if (!msg) return false
+  if (isUserPreemptionError(msg)) return false
   if (/window_gone|nao encontrado|not found|not in this snapshot/i.test(msg)) return false
   return /background_?occluded|foreground|focus|foco|mudou|trocou/i.test(msg)
+}
+
+/* User input wins: a foreground action interrupted by real user input (or
+   by a focus/tab change) must stop the whole task, never retry or steal
+   focus back. user_guard_unavailable means the preemption hook could not
+   start, so the foreground action was refused fail-closed. */
+function isUserPreemptionError(value: unknown): boolean {
+  const msg = typeof value === 'string'
+    ? value
+    : String((value && typeof value === 'object' && (value as any).error) || value || '')
+  return /(?:\buser_interrupted\b|\buser_guard_unavailable\b)/i.test(msg)
+}
+
+function isUserTakeoverError(value: unknown): boolean {
+  const msg = typeof value === 'string'
+    ? value
+    : String((value && typeof value === 'object' && (value as any).error) || value || '')
+  return /\buser_interrupted\b/i.test(msg)
+}
+
+function buildUserTakeoverInstruction(actionLabel?: unknown): string {
+  const label = sanitizeInlineText(actionLabel || 'ação', 160)
+  return `Ação interrompida (${label}): o usuário assumiu o controle do computador com mouse, teclado ou troca de foco/aba. A tarefa foi parada imediatamente, sem devolver o foco e sem repetir a ação. Não continue nem tente de novo sem o usuário pedir. Avise que parou porque o usuário assumiu o controle.`
+}
+
+function buildUserGuardUnavailableInstruction(actionLabel?: unknown): string {
+  const label = sanitizeInlineText(actionLabel || 'ação', 160)
+  return `Ação em primeiro plano recusada (${label}): não foi possível iniciar a proteção que interrompe a automação quando o usuário mexe no computador. Por segurança, nada foi digitado nem clicado. Informe o usuário e tente apenas quando a sessão de desktop permitir a proteção de input.`
+}
+
+/* Tracks the last input tick caused by the agent itself. A foreground
+   action stamps the tick it ended with; the next action compares the live
+   tick against it before touching input, so a user click between tool calls
+   also preempts the task. Background patterns and focuswindow never stamp. */
+function recordAgentInputTick(run: any, result: any): void {
+  if (!run || !result || result.ok !== true) return
+  const delivery = String(result.delivery || '').toLowerCase()
+  const method = String(result.method || '').toLowerCase()
+  if (delivery !== 'foreground' || method === 'focus') return
+  const tick = Number(result.lastInputTick)
+  if (Number.isFinite(tick) && tick > 0) run.lastInputTick = tick
+}
+
+function preemptionPayloadFields(run: any): Record<string, unknown> {
+  const tick = Number(run && run.lastInputTick)
+  return Number.isFinite(tick) && tick > 0 ? { expectedLastInputTick: tick } : {}
 }
 
 /* Resolves a snapshot app filter (string or array, as the model passes
@@ -3162,25 +3209,6 @@ type ToolContextWithModelCall = ToolContext & {
   context?: unknown
 }
 
-async function handleDesktopTurnCard(ctx: ToolContext): Promise<ToolResult> {
-  const { toolName, params, content, momai } = ctx
-  let run = desktopRuns.latestActiveRun()
-  if (!run) {
-    const latest = desktopRuns.listRuns(1)[0]
-    run = latest ? desktopRuns.getRun(String(latest.id)) : null
-  }
-  if (!run) {
-    return { tool: toolName, instruction: 'No desktop run to show.' }
-  }
-  const card = desktopRuns.buildRunCard(run)
-  await attachPreview(card, run)
-  return {
-    tool: toolName,
-    structuredResponse: card,
-    instruction: JSON.stringify({ runId: run.id, status: run.status }),
-  }
-}
-
 async function handleDesktopListRuns(ctx: ToolContext): Promise<ToolResult> {
   const { toolName, params, content, momai } = ctx
   const limit = Number(params.limit) > 0 ? Number(params.limit) : 10
@@ -3349,8 +3377,7 @@ async function handleDesktopStopRun(ctx: ToolContext): Promise<ToolResult> {
   desktopRuns.finishRun(run.id, 'stopped')
   desktopRuns.appendStep(run.id, { kind: 'info', label: t('stopped') })
   await desktopRuns.emitRunEvent(momai, 'desktop_run_finished', { runId: run.id, status: 'stopped' })
-  /* Text only: the single run card is attached by the host at turn end
-     (manifest.chatHooks.onTurnEnd -> desktop_turn_card). */
+  /* Text only: stopping a run does not emit a card. */
   return {
     tool: toolName,
     instruction: JSON.stringify({ runId: run.id, status: 'stopped' }),
@@ -3767,6 +3794,7 @@ async function handleDesktopAct(ctx: ToolContext): Promise<ToolResult> {
   const actAllowForeground = isForegroundConsent(params.allowForeground)
   const outcomes: string[] = []
   let aborted = false
+  let userPreempted = false
   let attempted = false
   let stopRecorded = false
   let timeoutRecorded = false
@@ -3778,6 +3806,17 @@ async function handleDesktopAct(ctx: ToolContext): Promise<ToolResult> {
      skipped (or failed) makes the task INCOMPLETE, never DONE. */
   const markSkipped = (msg: string) => {
     outcomes.push(msg)
+    aborted = true
+  }
+  const noteUserPreemption = (opName: string, error: unknown) => {
+    const takeover = isUserTakeoverError(error)
+    const stepLabel = `${opName}: INTERROMPIDO (${takeover ? 'usuario assumiu o controle' : 'protecao de input indisponivel'})`
+    outcomes.push(stepLabel)
+    desktopRuns.appendStep(run.id, {
+      kind: 'error',
+      label: takeover ? buildUserTakeoverInstruction(opName) : buildUserGuardUnavailableInstruction(opName),
+    })
+    userPreempted = true
     aborted = true
   }
   const currentRunStatus = (): string => {
@@ -3912,8 +3951,13 @@ async function handleDesktopAct(ctx: ToolContext): Promise<ToolResult> {
 
   async function actInvoke(payload: Record<string, any>) {
     try {
-      return await uiaProvider.invokeAction(payload)
+      const res = await uiaProvider.invokeAction({ ...preemptionPayloadFields(run), ...(payload || {}) })
+      if (res && res.ok === true) recordAgentInputTick(run, res)
+      return res
     } catch (err) {
+      /* A timeout may have injected input without returning a tick: forget
+         the baseline so the next action never blames the user for it. */
+      if (/timed?\s*out/i.test(errorMessage(err))) delete run.lastInputTick
       return { ok: false, error: errorMessage(err) }
     }
   }
@@ -3944,8 +3988,10 @@ async function handleDesktopAct(ctx: ToolContext): Promise<ToolResult> {
           ...(hwnd ? { hwnd } : {}),
           ...treeFlag,
           ...invokeOpts,
+          ...preemptionPayloadFields(run),
         })
       } catch (err) {
+        if (/timed?\s*out/i.test(errorMessage(err))) delete run.lastInputTick
         return { ok: false, error: errorMessage(err) }
       }
     }
@@ -3963,6 +4009,7 @@ async function handleDesktopAct(ctx: ToolContext): Promise<ToolResult> {
     type ActNameSuccess = Extract<ActNameResult, { ok: true }> & { blockedApp?: string }
     const handleSuccess = (res: any): ActNameSuccess => {        /* Capture the bound identity BEFORE ingesting: ingest
          refreshes run.snapshotApp to the found window. */
+      recordAgentInputTick(run, res)
       const boundApp = String(run.snapshotApp || '')
       const foundHwnd = normalizeHwnd(res.hwnd)
       const foundApp = String(res.appName || '')
@@ -4027,6 +4074,7 @@ async function handleDesktopAct(ctx: ToolContext): Promise<ToolResult> {
       if (checkRunAbort()) return { ok: false, error: 'run stopped' }
       if (res && res.ok === true) return handleSuccess(res)
       if (res && res.error) lastError = String(res.error)
+      if (isUserPreemptionError(lastError)) return { ok: false, error: lastError }
       if (res && res.boundStale === true) sawStale = true
       if (idx < attempts.length - 1) {
         if (isPastDeadline(deadline) || isActStopped()) break
@@ -4052,6 +4100,9 @@ async function handleDesktopAct(ctx: ToolContext): Promise<ToolResult> {
       && !isPastDeadline(deadline) && !isActStopped()) {
       const refocus = await actInvoke({ action: 'focuswindow', hwnd: boundHwnd })
       if (checkRunAbort()) return { ok: false, error: 'run stopped' }
+      if (refocus && refocus.ok !== true && isUserPreemptionError(refocus.error)) {
+        return { ok: false, error: String(refocus.error) }
+      }
       if (refocus && refocus.ok === true) {
         for (let idx = 0; idx < rounds.length; idx++) {
           if (checkRunAbort()) return { ok: false, error: 'run stopped' }
@@ -4065,6 +4116,7 @@ async function handleDesktopAct(ctx: ToolContext): Promise<ToolResult> {
             return out
           }
           if (res && res.error) lastError = String(res.error)
+          if (isUserPreemptionError(lastError)) return { ok: false, error: lastError }
           if (res && res.boundStale === true) sawStale = true
           if (idx < rounds.length - 1) {
             if (isPastDeadline(deadline) || isActStopped()) break
@@ -4221,6 +4273,10 @@ async function handleDesktopAct(ctx: ToolContext): Promise<ToolResult> {
         }
         const res = await actInvoke({ action: 'winsearch', text: query })
         if (checkRunAbort()) { aborted = true; continue }
+        if (res && res.ok !== true && isUserPreemptionError(res.error)) {
+          noteUserPreemption('launch', res.error)
+          continue
+        }
         if (!res || res.ok !== true) {
           const detail = sanitizeInlineText(res && res.error ? String(res.error) : 'unknown error', 200)
           desktopRuns.appendStep(run.id, { kind: 'error', label: `Launch "${safeQuery}" failed: ${detail}` })
@@ -4420,6 +4476,10 @@ async function handleDesktopAct(ctx: ToolContext): Promise<ToolResult> {
         const refocusNote = res.refocused ? ' (brought the window back and retried)' : ''
         outcomes.push(`${op} "${sanitizeInlineText(effName || effRole, 120)}"${autoTarget}: ok ("${sanitizeInlineText(res.label, 120)}")${reboundNote}${staleNote}${refocusNote}`)
       } else {
+        if (res && isUserPreemptionError(res.error)) {
+          noteUserPreemption(op, res.error)
+          continue
+        }
         /* The script stayed background-only per the guardrails: surface
            the consent request instead of a plain failure. */
         if (/background_unavailable/i.test(String((res && res.error) || ''))
@@ -4486,6 +4546,10 @@ async function handleDesktopAct(ctx: ToolContext): Promise<ToolResult> {
               outcomes.push(`click "${sanitizeInlineText(effName, 120)}": ok (keyboard fallback "${fallbackKey}" via "${sanitizeInlineText(pressRes.label, 120)}")`)
               continue
             }
+            if (pressRes && isUserPreemptionError((pressRes as any).error)) {
+              noteUserPreemption('press', (pressRes as any).error)
+              continue
+            }
           }
         }
         desktopRuns.appendStep(run.id, { kind: 'error', label: `${op} "${sanitizeInlineText(effName, 120)}" failed: ${sanitizeInlineText(res.error, 200)}` })
@@ -4529,6 +4593,11 @@ async function handleDesktopAct(ctx: ToolContext): Promise<ToolResult> {
           closed = true
           break
         }
+        if (res && isUserPreemptionError((res as any).error)) {
+          noteUserPreemption('close', (res as any).error)
+          refused = true
+          break
+        }
       }
       if (aborted) continue
       if (refused) continue
@@ -4565,6 +4634,10 @@ async function handleDesktopAct(ctx: ToolContext): Promise<ToolResult> {
             if (recordFrames) await captureRunFrame(run, stepLabel, stepContext(run.snapshotApp, run.snapshotTitle))
             outcomes.push(`close: ok (Alt+F4 via "${res.label}")${res.refocused ? ' (brought the window back and retried)' : ''}`)
           } else {
+            if (isUserPreemptionError(res.error)) {
+              noteUserPreemption('close', res.error)
+              continue
+            }
             desktopRuns.appendStep(run.id, { kind: 'error', label: `close failed: ${res.error}` })
             outcomes.push(`close: FAILED (${res.error})`)
             aborted = true
@@ -4597,12 +4670,16 @@ async function handleDesktopAct(ctx: ToolContext): Promise<ToolResult> {
       const gotoHwnd = normalizeHwnd(run.targetHwnd)
       const res = await actInvoke({
         action: 'gotourl',
-        text: escapeSendKeysText(checked.url),
+        text: checked.url,
         app: String(run.snapshotApp || ''),
         ...(gotoHwnd ? { hwnd: gotoHwnd } : {}),
       })
       if (isActStopped()) { aborted = true; continue }
       if (checkRunAbort()) continue
+      if (res && res.ok !== true && isUserPreemptionError(res.error)) {
+        noteUserPreemption('goto', res.error)
+        continue
+      }
       if (res && res.ok === true) {
         await sleepMs(NAVIGATION_SETTLE_MS, { deadline: Date.now() + NAVIGATION_SETTLE_MS + 1000, shouldAbort: isActStopped })
         if (isActStopped()) { aborted = true; continue }
@@ -4645,15 +4722,15 @@ async function handleDesktopAct(ctx: ToolContext): Promise<ToolResult> {
 
   if (checkRunAbort()) aborted = true
   else if (isActStopped()) aborted = true
-  const runFinishedEarly = timeoutRecorded || stopRecorded
+  const runFinishedEarly = timeoutRecorded || stopRecorded || userPreempted
   const runStillActive = !runFinishedEarly && (desktopRuns.getRun(run.id) || run).status === 'active'
-  const finalScreen = runStillActive
+  const finalScreen = runStillActive && !userPreempted
     ? await followupScreen(run, 'active', SNAPSHOT_FOLLOWUP_MAX_LINES, actSettings)
-    : { text: '(screen not read: run stopped)', snapshotId: null, nodes: [] }
+    : { text: userPreempted ? '(screen not read: user took control)' : '(screen not read: run stopped)', snapshotId: null, nodes: [] }
   await desktopRuns.emitRunEvent(momai, 'desktop_run_step', { runId: run.id, kind: 'action', label: `Task ${aborted ? 'stopped' : 'done'}: ${sanitizeInlineText(objective, 160)}` })
   /* A natural completion or failure ends the run and emits the declared
      finished event; an earlier timeout stop keeps its status. */
-  const finalStatus = run.status === 'stopped' ? 'stopped' : (aborted ? 'error' : 'done')
+  const finalStatus = (userPreempted || run.status === 'stopped') ? 'stopped' : (aborted ? 'error' : 'done')
   desktopRuns.finishRun(run.id, finalStatus)
   await desktopRuns.emitRunEvent(momai, 'desktop_run_finished', { runId: run.id, status: finalStatus })
   /* Terminal record for the loop guard above (best-effort): a run that
@@ -4670,13 +4747,15 @@ async function handleDesktopAct(ctx: ToolContext): Promise<ToolResult> {
   }
   const lines = outcomes.map((o, i) => `${i + 1}. ${o}`).join('\n')
   const finalText = finalScreen.text
-  const instruction = buildActTerminalInstruction({
-    aborted,
-    outcomesLength: outcomes.length,
-    stepsLength: steps.length,
-    lines,
-    finalText,
-  })
+  const instruction = userPreempted
+    ? `TASK STOPPED: o usuario assumiu o controle do computador (mouse, teclado ou troca de foco/aba). A tarefa foi parada imediatamente, sem devolver o foco e sem executar os passos restantes. Nao continue, nao tente de novo e nao traga a janela de volta sem o usuario pedir. Avise que parou porque o usuario assumiu o controle.\n${lines}`
+    : buildActTerminalInstruction({
+      aborted,
+      outcomesLength: outcomes.length,
+      stepsLength: steps.length,
+      lines,
+      finalText,
+    })
   /* The single run card: shown only when the whole task ends. */
   const card = desktopRuns.buildRunCard(run)
   await attachPreview(card, run)
@@ -4928,8 +5007,8 @@ async function handleDesktopSnapshot(ctx: ToolContext): Promise<ToolResult> {
   const list = uiaNodes.formatSnapshotForLlm(snapshot, SNAPSHOT_MAIN_MAX_LINES)
   const tail = snapshot.truncated ? '\n(List truncated: use desktop_find to search.)' : ''
   const opaque = uiaNodes.isTreeOpaque(snapshot.nodes) ? opaqueScreenWarning() : ''
-  /* No card here: the single run card is shown only when the task ends
-     (desktop_act done/stopped, desktop_stop_run, desktop_get_run). */
+  /* No card here: only tools that explicitly return one (desktop_get_run,
+     desktop_act done/stopped) attach a run card. */
   return {
     tool: toolName,
     instruction: markScreenText(`${header}\n${list}${tail}${opaque}`),
@@ -5005,14 +5084,33 @@ async function handleDesktopPointerTool(ctx: ToolContext): Promise<ToolResult> {
   const snapshotHwnd = normalizeHwnd(resolved.snapshot.hwnd)
   const hwndField = snapshotHwnd ? { hwnd: snapshotHwnd } : {}
   const consentFlag = foregroundPayloadFlag(settings, params.allowForeground)
+  const tickFields = preemptionPayloadFields(desktopRuns.latestActiveRun())
   if (toolName === 'desktop_click') {
-    payload = { path: node.path, rect: node.rect, name: node.name, app: resolved.snapshot.appName, action: 'click', ...hwndField, ...consentFlag }
+    payload = { path: node.path, rect: node.rect, name: node.name, app: resolved.snapshot.appName, action: 'click', ...hwndField, ...consentFlag, ...tickFields }
   } else if (toolName === 'desktop_type') {
     const text = String(params.text || '')
     if (!text) {
       return { tool: toolName, instruction: 'Tell me the text to type (text).' }
     }
-    payload = { path: node.path, rect: node.rect, name: node.name, app: resolved.snapshot.appName, action: 'setvalue', text, submit: isTrueFlag(params.submit), ...hwndField, ...consentFlag }
+    const structuredText = /[\t\r\n]/.test(text)
+    if (structuredText) {
+      const control = String(node.control || '').trim().toLowerCase()
+      if (control === 'edit') {
+        return {
+          tool: toolName,
+          instruction: `Nao digitei a tabela em "${sanitizeInlineText(node.name || node.control, 100)}" (campo Edit de linha unica): texto com tabulacoes ou quebras de linha corrompe a entrada quando enviado como teclas. Mire a celula/grade (DataItem) ou um campo multilinha (Document) com desktop_type e repita; nao use campo de edicao auxiliar/linha unica.`,
+        }
+      }
+      if (control !== 'dataitem' && control !== 'document') {
+        return {
+          tool: toolName,
+          instruction: `Nao digitei: texto com tabulacoes/quebras de linha precisa de um alvo de grade (DataItem) ou campo multilinha (Document), nao "${sanitizeInlineText(node.control || 'unknown', 40)}". Escolha a celula/grade e repita com a ref dela.`,
+        }
+      }
+      payload = { path: node.path, rect: node.rect, name: node.name, app: resolved.snapshot.appName, action: 'paste', text, submit: false, verifyPaste: control === 'dataitem', targetControl: control, ...hwndField, ...consentFlag, ...tickFields }
+    } else {
+      payload = { path: node.path, rect: node.rect, name: node.name, app: resolved.snapshot.appName, action: 'setvalue', text, submit: isTrueFlag(params.submit), ...hwndField, ...consentFlag, ...tickFields }
+    }
   } else {
     const key = escapeCalculatorPressKey(
       normalizePressKey(String(params.key || '')),
@@ -5021,13 +5119,18 @@ async function handleDesktopPointerTool(ctx: ToolContext): Promise<ToolResult> {
     if (!key) {
       return { tool: toolName, instruction: 'Tell me the key to press (key, e.g. {ENTER}).' }
     }
-    payload = { path: node.path, rect: node.rect, name: node.name, app: resolved.snapshot.appName, action: 'press', key, ...hwndField, ...consentFlag }
+    payload = { path: node.path, rect: node.rect, name: node.name, app: resolved.snapshot.appName, action: 'press', key, ...hwndField, ...consentFlag, ...tickFields }
     }
   async function attemptAction(target: Record<string, any>) {
     try {
       return await uiaProvider.invokeAction({ returnTree: true, ...(target || {}) })
     } catch (err) {
-      return { ok: false, error: errorText(err) }
+      const msg = errorText(err)
+      if (/timed?\s*out/i.test(msg)) {
+        const active = desktopRuns.latestActiveRun()
+        if (active) delete active.lastInputTick
+      }
+      return { ok: false, error: msg }
     }
     }
   let result = await attemptAction(payload)
@@ -5075,6 +5178,7 @@ async function handleDesktopPointerTool(ctx: ToolContext): Promise<ToolResult> {
               name: relocated.name,
               app: freshSnapshot.appName,
               ...(freshHwnd ? { hwnd: freshHwnd } : {}),
+              ...preemptionPayloadFields(run),
             }
             if (freshHwnd) run.targetHwnd = freshHwnd
             result = await attemptAction(payload)
@@ -5089,19 +5193,31 @@ async function handleDesktopPointerTool(ctx: ToolContext): Promise<ToolResult> {
      stolen focus, bring the snapshot's window back once and retry — but
      only with foreground consent, since refocusing steals input. */
   if ((!result || result.ok !== true)
+    && !isUserPreemptionError(result && result.error)
     && shouldAutoRefocus({ settings, consent: params.allowForeground, hwnd: snapshotHwnd, error: result && result.error })) {
     try {
-      const refocus = await uiaProvider.invokeAction({ action: 'focuswindow', hwnd: snapshotHwnd })
+      const refocus = await uiaProvider.invokeAction({ action: 'focuswindow', hwnd: snapshotHwnd, ...preemptionPayloadFields(run) })
       if (refocus && refocus.ok === true) {
-        result = await attemptAction(payload)
+        result = await attemptAction({ ...payload, ...preemptionPayloadFields(run) })
         if (result && result.ok === true) {
-          desktopRuns.appendStep(run.id, { kind: 'info', label: `${actionLabel} — brought the window back and retried` })
+          desktopRuns.appendStep(run.id, { kind: 'info', label: `${actionLabel} - brought the window back and retried` })
         }
+      } else if (refocus && isUserPreemptionError(refocus.error)) {
+        result = refocus
       }
     } catch {
       /* keep the original failure below */
     }
   }
+  if (result && result.ok !== true && isUserPreemptionError(result.error)) {
+    const takeover = isUserTakeoverError(result.error)
+    const message = takeover ? buildUserTakeoverInstruction(actionLabel) : buildUserGuardUnavailableInstruction(actionLabel)
+    desktopRuns.appendStep(run.id, { kind: 'error', label: message })
+    desktopRuns.finishRun(run.id, 'stopped')
+    await desktopRuns.emitRunEvent(momai, 'desktop_run_finished', { runId: run.id, status: 'stopped' })
+    return { tool: toolName, instruction: message }
+  }
+  recordAgentInputTick(run, result)
   if (result && result.ok === true) {
     /* A submitted web address navigates the browser: the tree riding
        back with the action is pre-navigation state, so settle for the
@@ -5130,21 +5246,18 @@ async function handleDesktopPointerTool(ctx: ToolContext): Promise<ToolResult> {
     if (settings.recordVisuals !== false) {
       await captureRunFrame(run, actionLabel, stepContext(resolved.snapshot.appName, resolved.snapshot.windowTitle))
     }
-    const target = bestTypeTarget(followup.nodes)
-    const typeHint = target && toolName !== 'desktop_type'
-      ? `\nPara DIGITAR, o campo certo e a ref ${target.ref} ("${sanitizeInlineText(target.name || target.control, 120)}"): chame desktop_type {ref: ${target.ref}, snapshotId: "${followup.snapshotId}", text: "<texto da tarefa>"}.`
+    const pasteNote = result && result.method === 'clipboard-paste'
+      ? (result.pasteVerified === true ? '\nColagem em bloco verificada pela leitura de volta.' : (result.pasteVerified === false ? '\nColagem em bloco executada; a leitura de volta nao confirmou o texto (confira a tela).' : ''))
       : ''
     const nextStep = followup.text
-      ? `${actionLabel} done.\nNOVA TELA (as refs antigas morreram, use SOMENTE estas):\n${followup.text}${typeHint}\nPROXIMO PASSO OBRIGATORIO: continue a tarefa AGORA com a chamada acima, escrevendo 1 linha de progresso junto (rodadas mudas cortam suas tools). Quando a tarefa estiver CONCLUIDA (nada mais a fazer), chame desktop_stop_run para encerrar a execucao. ${DIR_NO_FINAL_YET}`
+      ? `${actionLabel} done.\nNOVA TELA (as refs antigas morreram, use SOMENTE estas):\n${followup.text}${pasteNote}\nPROXIMO PASSO OBRIGATORIO: continue a tarefa AGORA com a chamada acima, escrevendo 1 linha de progresso junto (rodadas mudas cortam suas tools). Quando a tarefa estiver CONCLUIDA (nada mais a fazer), chame desktop_stop_run para encerrar a execucao. ${DIR_NO_FINAL_YET}`
       : JSON.stringify({
         ok: true,
         action: actionLabel,
         runId: run.id,
         next: 'A tela mudou e as refs antigas morreram: chame desktop_snapshot AGORA e use as novas refs para o proximo passo (ex.: desktop_type para digitar). Quando concluir a tarefa, chame desktop_stop_run para encerrar a execucao. Nao responda ao usuario antes de concluir.',
       })
-    /* Text only: the replay card is attached by the host once at turn end
-       (manifest.chatHooks.onTurnEnd -> desktop_turn_card), so the chat is
-       not flooded with one card per action. */
+    /* Text only: the action result carries the fresh screen, not a card. */
     return {
       tool: toolName,
       instruction: nextStep,
@@ -5164,8 +5277,7 @@ async function handleDesktopPointerTool(ctx: ToolContext): Promise<ToolResult> {
     }
   }
   /* Failure rides with the current screen: the retry can fix the target
-     and act in the same round. The card comes with the next success or
-     stop. */
+     and act in the same round. */
   const fresh = await followupScreen(run, resolved.snapshot.scope, SNAPSHOT_FOLLOWUP_ACTION_LINES, settings)
   if (fresh && (fresh as any).blocked) {
     const appLabel = sanitizeInlineText((fresh as any).appName || 'unknown', 120)
@@ -5181,7 +5293,6 @@ async function handleDesktopPointerTool(ctx: ToolContext): Promise<ToolResult> {
 }
 
 const DESKTOP_TOOL_HANDLERS: HandlerMap = {
-  desktop_turn_card: handleDesktopTurnCard,
   desktop_list_runs: handleDesktopListRuns,
   desktop_get_run: handleDesktopGetRun,
   desktop_get_frames: handleDesktopGetFrames,
@@ -5556,7 +5667,7 @@ const TOOLS = [
       name: 'desktop_type',
       target: 'client',
       clientType: 'desktop',
-      description: 'Types text into an element from a desktop_snapshot by ref, preferring a background value pattern. The result already carries the fresh screen with the new refs (a submitted web address settles first, then the loaded page comes back).',
+      description: 'Types text into an element from a desktop_snapshot by ref, preferring a background value pattern. Text containing tabs or newlines is pasted as a block into a grid cell (DataItem) or multiline field (Document); single-line Edit targets are refused instead of corrupting input. The result already carries the fresh screen with the new refs (a submitted web address settles first, then the loaded page comes back).',
       parameters: {
         type: 'object',
         required: ['ref', 'text'],
@@ -5678,7 +5789,7 @@ const TOOLS = [
 ]
 
 const EXPOSED_TOOL_NAMES = new Set(TOOLS.map((tool) => tool.name))
-const HOST_ONLY_TOOLS = new Set(['desktop_turn_card', 'desktop_page_settings'])
+const HOST_ONLY_TOOLS = new Set(['desktop_page_settings'])
 /* Control calls must reach the shared run store while a long execute is
    still awaiting provider I/O (e.g., stop a running desktop_act). */
 const CONTROL_TOOL_NAMES = new Set(['desktop_stop_run'])
@@ -5688,11 +5799,11 @@ async function executeTool({ content, args, toolName, momai, threadId, context }
   const text = String(content || '').trim()
   await debugLog(`execute called: toolName=${toolName}, text="${text.slice(0, 80)}"`, momai)
 
-  /* ── exposed desktop_* tools + explicit host-only hooks ──
+  /* ── exposed desktop_* tools + explicit host-only routes ──
      Hidden tools (desktop_act) are NOT dispatched here: the model only
      sees/uses the exposed tool list and unknown calls fall through to the
      explicit unknown-tool response below. desktop_page_settings is a page
-     route hook and rejects model/chat calls inside handleDesktopTool. */
+     route tool and rejects model/chat calls inside handleDesktopTool. */
   const isDesktopHostHook = typeof toolName === 'string' && HOST_ONLY_TOOLS.has(toolName)
   const isExposedDesktopTool = typeof toolName === 'string'
     && toolName.startsWith('desktop_')
@@ -5975,6 +6086,12 @@ module.exports.__internals = {
   pickUniqueRelocationNode,
   formatActMissError,
   shouldRefocusWindow,
+  isUserPreemptionError,
+  isUserTakeoverError,
+  buildUserTakeoverInstruction,
+  buildUserGuardUnavailableInstruction,
+  recordAgentInputTick,
+  preemptionPayloadFields,
   buildActFailHint,
   actCallSignature,
   shouldBlockActRepeat,

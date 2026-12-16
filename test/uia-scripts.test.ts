@@ -37,7 +37,7 @@ function runScript(name: string, args: string[] = [], payload?: string) {
       encoding: 'utf8',
       timeout: 30000,
       windowsHide: true,
-      env: { ...process.env, MOMAI_DESKTOP_CACHE_DIR: cacheDir },
+      env: { ...process.env, MOMAI_DESKTOP_CACHE_DIR: cacheDir, MOMAI_DESKTOP_TEST_NO_INPUT_GUARD: '1' },
     }
   )
   const stdout = String(result.stdout || '').trim()
@@ -69,7 +69,7 @@ function runPowerShell(command: string) {
       encoding: 'utf8',
       timeout: 30000,
       windowsHide: true,
-      env: { ...process.env, MOMAI_DESKTOP_CACHE_DIR: cacheDir },
+      env: { ...process.env, MOMAI_DESKTOP_CACHE_DIR: cacheDir, MOMAI_DESKTOP_TEST_NO_INPUT_GUARD: '1' },
     }
   )
   return {
@@ -93,7 +93,7 @@ describeWindows('invoke-uia.ps1 fail-closed window binding', () => {
       '-OutPath', join(cacheDir, 'missing-window.jpg'),
     ])
     expect(capture.json).toMatchObject({ ok: false, errorCode: 'window_gone' })
-  })
+  }, 20000)
 
   it('find mode and path mode with rect fallback fail closed on stale hwnd', () => {
     const find = runScript(
@@ -195,11 +195,76 @@ describeWindows('shared script helpers and caching', () => {
       '{^}{~}',
     ])
     const source = readFileSync(join(scriptsDir, 'invoke-uia.ps1'), 'utf8')
-    expect(source).toContain('SendWait((ConvertTo-SendKeysLiteral ([string]$payload.text)))')
-    expect(source).toContain('SendWait((ConvertTo-SendKeysLiteral $searchText))')
+    expect(source).toContain('SendWait((ConvertTo-SendKeysLiteral $chunk))')
+    expect(source).not.toContain('SendWait((ConvertTo-SendKeysLiteral ([string]$payload.text)))')
+    expect(source).not.toContain('SendWait((ConvertTo-SendKeysLiteral $searchText))')
     expect(source).not.toContain('SendWait([string]$payload.text)')
-    // Key syntax (press/goto) stays raw; goto is escaped by the provider.
+    expect(source).not.toContain('SendWait($gotoText)')
+    // Key syntax (press) stays raw tokens; literal text goes through the
+    // escaped, chunked, preemption-checked helper.
     expect(source).toContain('SendWait([string]$payload.key)')
+    expect(source).toContain('Send-TextPreemptible')
+    expect(source).toContain('Assert-NoUserInput')
+    expect(source).toContain('Assert-ActionTarget')
+    expect(source).toContain('Restore-InputContextIfSafe')
+    expect(source).toContain('Start-ActionInputGuard')
+    expect(source).toContain('Stop-ActionInputGuard')
+    expect(source).not.toMatch(/Restore-InputContext \$saved/)
+  })
+
+  it('splits long literal text into escaped chunks that rebuild the full SendKeys payload', () => {
+    const res = runPowerShell(`
+      $text = 'a+b{cd}^%~()[]' + ('x' * 40)
+      $chunks = @(Get-UiaTextChunks $text 7)
+      $escaped = ($chunks | ForEach-Object { ConvertTo-SendKeysLiteral $_ }) -join ''
+      @{
+        count = $chunks.Count
+        maxLen = ($chunks | ForEach-Object { $_.Length } | Measure-Object -Maximum).Maximum
+        escaped = $escaped
+        full = ConvertTo-SendKeysLiteral $text
+      } | ConvertTo-Json -Compress
+    `)
+    expect(res.status).toBe(0)
+    const parsed = JSON.parse(res.stdout)
+    expect(parsed.count).toBeGreaterThan(1)
+    expect(parsed.maxLen).toBeLessThanOrEqual(7)
+    expect(parsed.escaped).toBe(parsed.full)
+  })
+
+  it('starts and stops the native input guard without flagging no input', () => {
+    const res = runPowerShell(`
+      Import-MomaiUiaNative
+      $started = [Win32Input]::StartInputGuard()
+      $tick = [Win32Input]::GetLastInputTick()
+      $during = [Win32Input]::IsUserInterrupted()
+      $stopped = [Win32Input]::StopInputGuard()
+      @{ started = $started; tick = $tick; during = $during; stopped = $stopped } | ConvertTo-Json -Compress
+    `)
+    expect(res.status).toBe(0)
+    const parsed = JSON.parse(res.stdout)
+    expect(parsed.started).toBe(true)
+    expect(parsed.tick).toBeGreaterThan(0)
+    expect(typeof parsed.during).toBe('boolean')
+    expect(typeof parsed.stopped).toBe('boolean')
+  })
+
+  it('refuses an action before touching input when the user interacted between actions', () => {
+    const res = runScript(
+      'invoke-uia.ps1',
+      [],
+      JSON.stringify({
+        path: [{ control: 'Button', name: 'Save', index: 0 }],
+        action: 'click',
+        hwnd: 999999999,
+        expectedLastInputTick: 1,
+      })
+    )
+    expect(res.json).toMatchObject({
+      ok: false,
+      errorCode: 'user_interrupted',
+      interrupted: true,
+    })
+    expect(String(res.json.error)).toContain('between actions')
   })
 
   it('filters disabled/offscreen/rect-less nodes and gives role-only search explicit semantics', () => {

@@ -63,7 +63,7 @@ refs novas, sem novo snapshot.
 3. Vários campos: Tab/Enter (`type`+`submit:true`), não clique um por um.
 4. Erro devolve a tela com o motivo: ajuste alvo/papel/ref e tente de novo
    na mesma rodada.
-5. Concluída: só responda (o card aparece sozinho no fim).
+5. Concluída: só responda.
    `desktop_stop_run` só INTERROMPE tarefa em andamento; não chame ao concluir.
 
 Pergunte só em ambiguidade real (botões iguais, ação destrutiva) — nunca
@@ -83,6 +83,7 @@ automação visual: use ferramentas de arquivos, sem abrir janelas.
   ativo permitido e mostram janelas visíveis.
 - Só refs do último resultado, mesmo `snapshotId` (~90s).
 - Janela ativa mudou (aviso no snapshot): pare e avise; nunca aja na errada.
+- Input do usuário é preempção: se ele mexer no mouse/teclado ou trocar foco/aba, pare na hora; avise e não repita.
 - Primeiro plano recusado (press, fallback mouse/teclado): peça confirmação
   e repita com `allowForeground:true` — vale para launch, click, type e press.
 - App fora dos permitidos: oriente liberar no page do MomAI Desktop.

@@ -35,7 +35,6 @@ interface Manifest {
   permissions: string[]
   ui: { page: string; panel: string }
   eventTypes: Record<string, { label: string; fields: Record<string, { label: string; type: string }> }>
-  chatHooks: { onTurnEnd: { tool: string } }
   routes: Array<{ method: string; path: string; tool: string }>
   tools: ManifestTool[]
   storage: { locations: string[] }
@@ -160,7 +159,7 @@ describe('manifest contract', () => {
     expect(byPath.get('/rescan')).toBe('search_local_items')
   })
 
-  it('declares well-formed event types and the turn-card hook', () => {
+  it('declares well-formed event types and no turn-end card hook', () => {
     const allowedTypes = new Set(['string', 'number', 'boolean'])
     for (const [eventName, event] of Object.entries(manifest.eventTypes)) {
       expect(event.label.trim(), eventName).not.toBe('')
@@ -170,8 +169,8 @@ describe('manifest contract', () => {
         expect(allowedTypes.has(field.type), `${eventName}.${fieldName}`).toBe(true)
       }
     }
-    // Host hook, not a model tool: dispatched by the host at turn end.
-    expect(manifest.chatHooks.onTurnEnd.tool).toBe('desktop_turn_card')
+    // The turn-end card hook was removed: cards are emitted only by tools.
+    expect((manifest as { chatHooks?: unknown }).chatHooks).toBeUndefined()
     expect(manifest.tools.map((tool) => tool.name)).not.toContain('desktop_turn_card')
   })
 
@@ -218,8 +217,8 @@ describe('manifest contract', () => {
     ]) {
       expect(head, critical).toContain(critical)
     }
-    // Ending a successful task needs no stop tool: the card appears alone
-    // at turn end, and desktop_stop_run marks the run as stopped.
+    // Ending a successful task needs no stop tool: desktop_stop_run only
+    // interrupts a run in progress.
     expect(head).toContain('não chame ao concluir')
   })
 

@@ -20,9 +20,59 @@ $script:MomaiUiaMaxPayloadBytes = 65536
 $script:MomaiUiaNativeSource = @'
 using System;
 using System.Runtime.InteropServices;
+using System.Threading;
 public static class Win32Input {
   [StructLayout(LayoutKind.Sequential)]
   public struct POINT { public int X; public int Y; }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct MSG {
+    public IntPtr hwnd;
+    public uint message;
+    public IntPtr wParam;
+    public IntPtr lParam;
+    public uint time;
+    public int ptX;
+    public int ptY;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct KBDLLHOOKSTRUCT {
+    public uint vkCode;
+    public uint scanCode;
+    public uint flags;
+    public uint time;
+    public IntPtr dwExtraInfo;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct MSLLHOOKSTRUCT {
+    public POINT pt;
+    public uint mouseData;
+    public uint flags;
+    public uint time;
+    public IntPtr dwExtraInfo;
+  }
+  public delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
+  [DllImport("user32.dll")]
+  public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+  [DllImport("user32.dll", SetLastError = true)]
+  public static extern IntPtr SetWindowsHookEx(int idHook, HookProc lpfn, IntPtr hMod, uint dwThreadId);
+  [DllImport("user32.dll")]
+  public static extern bool UnhookWindowsHookEx(IntPtr hhk);
+  [DllImport("user32.dll")]
+  public static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+  [DllImport("user32.dll")]
+  public static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+  [DllImport("user32.dll")]
+  public static extern bool TranslateMessage(ref MSG lpMsg);
+  [DllImport("user32.dll")]
+  public static extern IntPtr DispatchMessage(ref MSG lpMsg);
+  [DllImport("user32.dll")]
+  public static extern bool PostThreadMessage(uint idThread, uint Msg, IntPtr wParam, IntPtr lParam);
+  [DllImport("kernel32.dll")]
+  public static extern uint GetCurrentThreadId();
+  [DllImport("kernel32.dll", CharSet = CharSet.Auto)]
+  public static extern IntPtr GetModuleHandle(string lpModuleName);
   [StructLayout(LayoutKind.Sequential)]
   public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
   [DllImport("user32.dll")]
@@ -61,6 +111,139 @@ public static class Win32Input {
   public static extern bool IsWindow(IntPtr hWnd);
   [DllImport("user32.dll")]
   public static extern bool SetProcessDPIAware();
+
+  private static readonly object GuardLock = new object();
+  private static readonly ManualResetEvent GuardReady = new ManualResetEvent(false);
+  private static Thread GuardThread;
+  private static uint GuardThreadId;
+  private static IntPtr KeyboardHook = IntPtr.Zero;
+  private static IntPtr MouseHook = IntPtr.Zero;
+  private static HookProc KeyboardProcRef;
+  private static HookProc MouseProcRef;
+  private static volatile bool GuardRunning;
+  private static volatile bool GuardStop;
+  private static volatile bool GuardInterrupted;
+  private static int GuardReason;
+
+  public static uint GetLastInputTick() {
+    try {
+      LASTINPUTINFO info = new LASTINPUTINFO();
+      info.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+      if (!GetLastInputInfo(ref info)) return 0;
+      return info.dwTime;
+    } catch { return 0; }
+  }
+
+  public static bool IsUserInterrupted() {
+    return GuardInterrupted;
+  }
+
+  public static int GetInterruptReason() {
+    return GuardReason;
+  }
+
+  public static bool StartInputGuard() {
+    lock (GuardLock) {
+      if (GuardRunning) return true;
+      GuardInterrupted = false;
+      GuardReason = 0;
+      GuardStop = false;
+      GuardReady.Reset();
+      GuardThread = new Thread(GuardThreadProc);
+      GuardThread.IsBackground = true;
+      GuardThread.Start();
+      GuardReady.WaitOne(2000);
+      if (KeyboardHook == IntPtr.Zero || MouseHook == IntPtr.Zero) {
+        GuardStop = true;
+        if (GuardThreadId != 0) PostThreadMessage(GuardThreadId, 0x0012, IntPtr.Zero, IntPtr.Zero);
+        try { GuardThread.Join(800); } catch {}
+        if (KeyboardHook != IntPtr.Zero) { UnhookWindowsHookEx(KeyboardHook); KeyboardHook = IntPtr.Zero; }
+        if (MouseHook != IntPtr.Zero) { UnhookWindowsHookEx(MouseHook); MouseHook = IntPtr.Zero; }
+        GuardThreadId = 0;
+        GuardThread = null;
+        return false;
+      }
+      GuardRunning = true;
+      return true;
+    }
+  }
+
+  public static bool StopInputGuard() {
+    bool interrupted;
+    lock (GuardLock) {
+      interrupted = GuardInterrupted;
+      if (GuardRunning) {
+        GuardStop = true;
+        uint tid = GuardThreadId;
+        if (tid != 0) PostThreadMessage(tid, 0x0012, IntPtr.Zero, IntPtr.Zero);
+        Thread thread = GuardThread;
+        if (thread != null && thread.IsAlive) {
+          try { thread.Join(1200); } catch {}
+        }
+        GuardRunning = false;
+        GuardThreadId = 0;
+        GuardThread = null;
+      }
+    }
+    return interrupted;
+  }
+
+  private static void GuardThreadProc() {
+    try {
+      GuardThreadId = GetCurrentThreadId();
+      KeyboardProcRef = new HookProc(KeyboardHookCallback);
+      MouseProcRef = new HookProc(MouseHookCallback);
+      IntPtr module = GetModuleHandle(null);
+      KeyboardHook = SetWindowsHookEx(13, KeyboardProcRef, module, 0);
+      MouseHook = SetWindowsHookEx(14, MouseProcRef, module, 0);
+    } catch {
+      KeyboardHook = IntPtr.Zero;
+      MouseHook = IntPtr.Zero;
+    }
+    GuardReady.Set();
+    if (KeyboardHook == IntPtr.Zero || MouseHook == IntPtr.Zero) return;
+    try {
+      MSG msg;
+      while (!GuardStop && GetMessage(out msg, IntPtr.Zero, 0, 0) > 0) {
+        TranslateMessage(ref msg);
+        DispatchMessage(ref msg);
+      }
+    } catch {}
+    if (KeyboardHook != IntPtr.Zero) { UnhookWindowsHookEx(KeyboardHook); KeyboardHook = IntPtr.Zero; }
+    if (MouseHook != IntPtr.Zero) { UnhookWindowsHookEx(MouseHook); MouseHook = IntPtr.Zero; }
+  }
+
+  private static IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam) {
+    try {
+      if (nCode >= 0) {
+        KBDLLHOOKSTRUCT info = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
+        if ((info.flags & 0x10u) == 0u) {
+          GuardReason = 1;
+          GuardInterrupted = true;
+        }
+      }
+    } catch {}
+    return CallNextHookEx(KeyboardHook, nCode, wParam, lParam);
+  }
+
+  private static IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam) {
+    try {
+      if (nCode >= 0) {
+        int msg = wParam.ToInt32();
+        bool isButtonOrWheel = msg == 0x0201 || msg == 0x0202 || msg == 0x0204 || msg == 0x0205
+          || msg == 0x0207 || msg == 0x0208 || msg == 0x020B || msg == 0x020C
+          || msg == 0x020A || msg == 0x020E;
+        if (isButtonOrWheel) {
+          MSLLHOOKSTRUCT info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
+          if ((info.flags & 0x01u) == 0u) {
+            GuardReason = 2;
+            GuardInterrupted = true;
+          }
+        }
+      }
+    } catch {}
+    return CallNextHookEx(MouseHook, nCode, wParam, lParam);
+  }
 }
 '@
 
@@ -448,4 +631,67 @@ function Get-UiaErrorCode {
     return @{ code = $Matches[1]; text = $Matches[2] }
   }
   return @{ code = 'uia_error'; text = $msg }
+}
+
+function Start-UiaInputGuard {
+  # Deterministic unit tests run while a real user may be using the desktop;
+  # only tests set this flag, production never does.
+  if ([string]$env:MOMAI_DESKTOP_TEST_NO_INPUT_GUARD -eq '1') { return $true }
+  try {
+    if (-not ('Win32Input' -as [type])) { Import-MomaiUiaNative }
+    return [Win32Input]::StartInputGuard()
+  } catch {
+    return $false
+  }
+}
+
+function Stop-UiaInputGuard {
+  try {
+    if ('Win32Input' -as [type]) { return [Win32Input]::StopInputGuard() }
+  } catch {}
+  return $false
+}
+
+function Test-UiaUserInput {
+  try {
+    if ('Win32Input' -as [type]) { return [Win32Input]::IsUserInterrupted() }
+  } catch {}
+  return $false
+}
+
+function Get-UiaLastInputTick {
+  try {
+    if ('Win32Input' -as [type]) { return [long][Win32Input]::GetLastInputTick() }
+  } catch {}
+  return 0
+}
+
+function Get-UiaFocusToken {
+  try {
+    $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
+    if ($null -eq $focused) { return '' }
+    $rid = $focused.GetRuntimeId()
+    if ($null -eq $rid) { return '' }
+    return (($rid | ForEach-Object { [string]$_ }) -join '.')
+  } catch {
+    return ''
+  }
+}
+
+function Get-UiaTextChunks {
+  param($Text, [int]$ChunkSize = 24)
+  $s = [string]$Text
+  if (-not $s) { return @() }
+  $size = [Math]::Max(1, $ChunkSize)
+  $chunks = New-Object System.Collections.ArrayList
+  $offset = 0
+  while ($offset -lt $s.Length) {
+    $len = [Math]::Min($size, $s.Length - $offset)
+    if (($offset + $len) -lt $s.Length -and [Char]::IsHighSurrogate($s[$offset + $len - 1])) {
+      if (($offset + $len) -lt $s.Length) { $len++ }
+    }
+    [void]$chunks.Add($s.Substring($offset, $len))
+    $offset += $len
+  }
+  return $chunks.ToArray()
 }
