@@ -5596,6 +5596,7 @@ const TOOLS = [
       target: 'client',
       clientType: 'desktop',
       description: 'Abre pasta, arquivo ou programa pelo caminho absoluto. Use APENAS com caminho absoluto retornado pelo search_local_items. Nunca trava: responde em segundos mesmo se o app ja estiver aberto. Depois de abrir, a janela ja vem lida no proprio resultado (use as refs direto); so chame desktop_snapshot se o resultado nao trouxer a tela.',
+      permission: 'ask',
       parameters: {
         type: 'object',
         required: ['path'],
