@@ -10,6 +10,8 @@ interface ManifestTool {
   description?: string
   target?: string
   clientType?: string
+  permission?: string
+  uiOnly?: boolean
   parameters?: {
     type?: string
     required?: string[]
@@ -133,20 +135,17 @@ describe('manifest contract', () => {
     }
   })
 
-  it('declares routes against published tools or explicit hidden page hooks', () => {
+  it('declares routes against published tools and marks the page hook uiOnly', () => {
     const toolNames = new Set(manifest.tools.map((tool) => tool.name))
-    // Hidden page route tools are intentionally absent from the model-facing
-    // tool list; the runtime rejects model/chat calls for them.
-    const hiddenRouteTools = new Set(['desktop_page_settings'])
     const paths = new Set<string>()
     for (const route of manifest.routes) {
       expect(route.method).toBe('POST')
       expect(paths.has(route.path), route.path).toBe(false)
       paths.add(route.path)
-      const valid = toolNames.has(route.tool) || hiddenRouteTools.has(route.tool)
-      expect(valid, `${route.path} -> ${route.tool}`).toBe(true)
+      expect(toolNames.has(route.tool), `${route.path} -> ${route.tool}`).toBe(true)
     }
-    expect(toolNames.has('desktop_page_settings')).toBe(false)
+    const pageSettings = manifest.tools.find((tool) => tool.name === 'desktop_page_settings')
+    expect(pageSettings).toMatchObject({ permission: 'allow', uiOnly: true })
     expect(new Map(manifest.routes.map((route) => [route.path, route.tool])).get('/settings')).toBe(
       'desktop_page_settings'
     )

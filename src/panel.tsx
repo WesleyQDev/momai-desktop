@@ -4,6 +4,7 @@
  * objective and run id are all in the summary. Renderer registration
  * lives in the page entry only (registering here duplicated it).
  */
+import './register-cards'
 import { navigateTo } from './registry-bridge'
 import DesktopRunCard from './components/DesktopRunCard'
 import { useDesktopRuns } from './hooks/useDesktopRun'

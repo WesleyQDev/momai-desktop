@@ -9,6 +9,8 @@ const runtime = require('../runtime.ts') as {
   tools: Array<{
     name: string
     description: string
+    permission?: string
+    uiOnly?: boolean
     parameters?: { properties?: Record<string, unknown> }
   }>
   execute: (payload: {
@@ -100,13 +102,19 @@ describe('model-facing desktop_settings is read-only', () => {
 })
 
 describe('hidden page settings route tool', () => {
-  it('is not exposed to the model and is wired only through the manifest route', () => {
-    expect(runtime.tools.map((tool) => tool.name)).not.toContain('desktop_page_settings')
+  it('is marked uiOnly and is wired only through the manifest route', () => {
+    expect(runtime.tools.find((tool) => tool.name === 'desktop_page_settings')).toMatchObject({
+      permission: 'allow',
+      uiOnly: true,
+    })
     const manifest = JSON.parse(fs.readFileSync(path.join(extensionDir, 'manifest.json'), 'utf8')) as {
-      tools: Array<{ name: string }>
+      tools: Array<{ name: string; permission?: string; uiOnly?: boolean }>
       routes: Array<{ path: string; tool: string }>
     }
-    expect(manifest.tools.map((tool) => tool.name)).not.toContain('desktop_page_settings')
+    expect(manifest.tools.find((tool) => tool.name === 'desktop_page_settings')).toMatchObject({
+      permission: 'allow',
+      uiOnly: true,
+    })
     const route = manifest.routes.find((entry) => entry.path === '/settings')
     expect(route?.tool).toBe('desktop_page_settings')
   })

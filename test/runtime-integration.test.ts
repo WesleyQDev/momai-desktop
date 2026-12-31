@@ -214,13 +214,18 @@ describe('launch and guardrail ordering', () => {
     let invoked = 0
     patchProvider({
       isSupported: () => true,
+      listWindows: async () => ({
+        ok: true,
+        windows: [{ hwnd: 101, title: 'notes.txt - Notepad', app: 'notepad' }],
+      }),
       dumpTree: async () => tree({ appName: 'notepad', windowTitle: 'notes.txt - Notepad' }),
       invokeAction: async () => { invoked++; return { ok: true } },
     })
     const started = Date.now()
     const res = await runtime.execute({ toolName: 'desktop_launch', args: { query: 'Notepad' }, content: '', momai })
     const elapsed = Date.now() - started
-    expect(res.instruction).toContain('Launched "Notepad"')
+    expect(res.instruction).toContain('Launched')
+    expect(res.instruction).toContain('Notepad')
     expect(launchCalls()).toBe(1)
     expect(invoked).toBe(0)
     expect(elapsed).toBeLessThan(1500)
@@ -237,6 +242,10 @@ describe('launch and guardrail ordering', () => {
     let invoked = 0
     patchProvider({
       isSupported: () => true,
+      listWindows: async () => ({
+        ok: true,
+        windows: [{ hwnd: 202, title: 'New Tab', app: 'chrome' }],
+      }),
       dumpTree: async () => tree({ appName: 'chrome', windowTitle: 'New Tab' }),
       invokeAction: async () => { invoked++; return { ok: true } },
     })
@@ -245,6 +254,34 @@ describe('launch and guardrail ordering', () => {
     expect(invoked).toBe(0)
     const run = runs.latestActiveRun()
     expect(run.steps.some((s: any) => s.kind === 'error' && /not in (the )?allowed list/i.test(s.label))).toBe(true)
+  })
+
+  it('rebinds a background launch from list-windows without dumping the foreground tree', async () => {
+    const momai = makeMomai()
+    await configure(momai, { allowedApps: ['msedge', 'electron'] })
+    mockStartApps([{ Name: 'Microsoft Edge', AppID: 'MSEdge' }])
+    let dumps = 0
+    let invoked = 0
+    patchProvider({
+      isSupported: () => true,
+      listWindows: async () => ({
+        ok: true,
+        windows: [{ hwnd: 404, title: 'YouTube - Microsoft Edge', app: 'msedge' }],
+      }),
+      dumpTree: async () => { dumps++; return tree({ appName: 'electron', windowTitle: 'MomAI', hwnd: 9 }) },
+      invokeAction: async () => { invoked++; return { ok: true } },
+    })
+    const started = Date.now()
+    const res = await runtime.execute({ toolName: 'desktop_launch', args: { query: 'Microsoft Edge' }, content: '', momai })
+    const elapsed = Date.now() - started
+    expect(res.instruction).toContain('Launched')
+    expect(res.instruction).toContain('Microsoft Edge')
+    expect(dumps).toBe(0)
+    expect(invoked).toBe(0)
+    expect(elapsed).toBeLessThan(1500)
+    const run = runs.latestActiveRun()
+    expect(run?.targetHwnd).toBe(404)
+    expect(run?.snapshotApp).toBe('msedge')
   })
 
   it('refuses the keystroke fallback before touching input when foreground is blocked', async () => {

@@ -3406,6 +3406,31 @@ async function handleDesktopLaunch(ctx: ToolContext): Promise<ToolResult> {
   if (!runFresh) run = desktopRuns.createRun(objective)
   const priorApp = runFresh ? String(run.snapshotApp || '') : ''
   const safeQuery = sanitizeInlineText(query, 120)
+  /* Background launches usually leave the foreground on another window
+     (MomAI, terminal, browser). Reading the full active UIA tree first wasted
+     seconds on Electron/Chromium trees only to discard it after the rebound.
+     When the launched app already has a window behind the foreground,
+     list-windows finds it cheaply and binds it in the same probe, skipping
+     the heavy dump; a cold launch without a window yet keeps the old path. */
+  const launchProbe = async () => {
+    let listed: any = null
+    try {
+      listed = await uiaProvider.listWindows()
+    } catch {
+      listed = null
+    }
+    const windows = listed && listed.ok === true && Array.isArray(listed.windows) ? listed.windows : []
+    const launchedWindow = findLaunchWindow(windows, query)
+    if (launchedWindow) {
+      return {
+        appName: launchedWindow.app,
+        windowTitle: launchedWindow.title,
+        hwnd: launchedWindow.hwnd,
+        screen: null,
+      }
+    }
+    return followupScreen(run || {}, 'active', 18, launchSettings, uiaProvider)
+  }
   const launchResult = await launchAndVerify({
     query,
     settings: launchSettings,
@@ -3415,6 +3440,7 @@ async function handleDesktopLaunch(ctx: ToolContext): Promise<ToolResult> {
     allowForeground: params.allowForeground,
     allowWinsearch: true,
     verifyRounds: 1,
+    probe: launchProbe,
   })
   const blockedInstruction = (appName: unknown) =>
     `App "${sanitizeInlineText(appName || 'unknown', 120)}" is not in the allowed list. Ask the user to allow it on the MomAI Desktop page.`
@@ -5582,6 +5608,7 @@ async function debugLog(msg: string, momai?: any) {
 const TOOLS = [
     {
       name: 'search_local_items',
+      permission: 'allow',
       description: 'Busca pastas, arquivos, programas e aplicativos no computador local por nome. Uma busca basta: nao repita com parafrases, decida pelo score. Depois de escolher o caminho, chame open_local_item: ele ja devolve a tela da janela aberta com as refs. Nao pare para perguntar quando a tarefa tem proximos passos (clicar, digitar, automatizar). Retorna caminhos absolutos com score de confianca.',
       parameters: {
         type: 'object',
@@ -5608,6 +5635,7 @@ const TOOLS = [
     },
     {
       name: 'desktop_launch',
+      permission: 'allow',
       target: 'client',
       clientType: 'desktop',
       description: 'Opens any PROGRAM via Windows Search (Start menu): presses the Windows key, types the name and confirms. Needs no snapshot and no focused window. Prefers a background direct launch; the keystroke fallback needs allowForeground:true after the user confirms, unless the guardrails allow it. For FILES and FOLDERS use search_local_items instead. When the request also contains a web address, call this tool with just the program name, then take a desktop_snapshot and navigate step by step: type the address into the address bar (desktop_type with submit:true) or focus it with desktop_press ^l first.',
@@ -5622,6 +5650,7 @@ const TOOLS = [
     },
     {
       name: 'desktop_snapshot',
+      permission: 'allow',
       target: 'client',
       clientType: 'desktop',
       description: 'Reads a window through the Windows accessibility tree and lists clickable elements as numbered refs. Defaults to the task window (bound by launch/act), so user clicks elsewhere don\'t hijack the read; without a bound task reads the foreground window. Use scope:"desktop" for the whole desktop, or apps:["Name"] to force a program even behind the foreground. Call it at the start of a task or when the last result did not carry a fresh screen: every action result already brings the new screen with the new refs. Element analysis must use this tree, never pixel coordinates.',
@@ -5636,6 +5665,7 @@ const TOOLS = [
     },
     {
       name: 'desktop_find',
+      permission: 'allow',
       target: 'client',
       clientType: 'desktop',
       description: 'Searches the last desktop_snapshot for an element by visible name. Returns matching refs. On a miss, take one fresh desktop_snapshot instead of searching again.',
@@ -5651,6 +5681,7 @@ const TOOLS = [
     },
     {
       name: 'desktop_click',
+      permission: 'allow',
       target: 'client',
       clientType: 'desktop',
       description: 'Clicks an element from a desktop_snapshot by ref, preferring a background accessibility pattern that never moves the real cursor. Foreground takeover needs explicit user consent. The result already carries the fresh screen with the new refs; on failure it also brings the current screen so you can fix the target and retry in the same round.',
@@ -5666,6 +5697,7 @@ const TOOLS = [
     },
     {
       name: 'desktop_type',
+      permission: 'allow',
       target: 'client',
       clientType: 'desktop',
       description: 'Types text into an element from a desktop_snapshot by ref, preferring a background value pattern. Text containing tabs or newlines is pasted as a block into a grid cell (DataItem) or multiline field (Document); single-line Edit targets are refused instead of corrupting input. The result already carries the fresh screen with the new refs (a submitted web address settles first, then the loaded page comes back).',
@@ -5683,6 +5715,7 @@ const TOOLS = [
     },
     {
       name: 'desktop_press',
+      permission: 'allow',
       target: 'client',
       clientType: 'desktop',
       description: 'Presses a key while an element from a desktop_snapshot has focus. Keys use SendKeys syntax, e.g. {ENTER}, {TAB}, ^c. Foreground keys need explicit user consent. The result already carries the fresh screen with the new refs.',
@@ -5699,6 +5732,7 @@ const TOOLS = [
     },
     {
       name: 'desktop_get_run',
+      permission: 'allow',
       description: 'Shows one desktop automation run with its step timeline for the MomAI Desktop page card.',
       parameters: {
         type: 'object',
@@ -5709,6 +5743,7 @@ const TOOLS = [
     },
     {
       name: 'desktop_list_runs',
+      permission: 'allow',
       description: 'Lists recent desktop automation runs.',
       parameters: {
         type: 'object',
@@ -5719,6 +5754,7 @@ const TOOLS = [
     },
     {
       name: 'desktop_stop_run',
+      permission: 'allow',
       description: 'Stops an active desktop automation run.',
       parameters: {
         type: 'object',
@@ -5729,6 +5765,7 @@ const TOOLS = [
     },
     {
       name: 'desktop_get_frames',
+      permission: 'allow',
       description: 'Returns the replay screenshots of a desktop run for the MomAI Desktop page (titles + images). Page use; the model does not need to call this.',
       parameters: {
         type: 'object',
@@ -5739,6 +5776,7 @@ const TOOLS = [
     },
     {
       name: 'desktop_settings',
+      permission: 'allow',
       description: 'Reads MomAI Desktop guardrails (allowed apps, limits, replay, safe-stop, background-only mode and foreground approval). Read-only for the assistant: the user changes settings on the MomAI Desktop page.',
       parameters: {
         type: 'object',
@@ -5747,6 +5785,7 @@ const TOOLS = [
     },
     {
       name: 'desktop_describe',
+      permission: 'allow',
       target: 'client',
       clientType: 'desktop',
       description: 'Looks at a screen or a program window and describes it in detail, or answers a question about what is visible. Use when the user asks what is on screen, or to orient in a tricky opaque area (canvas, custom UI). Nothing is written to disk. Needs a vision-capable model; otherwise explains the limit. Respects the allowed apps list: window captures require the target app to be allowed; screen captures require the active app to be allowed and include every visible window.',
@@ -5761,6 +5800,7 @@ const TOOLS = [
     },
     {
       name: 'desktop_screenshot',
+      permission: 'allow',
       target: 'client',
       clientType: 'desktop',
       description: 'Print/screenshot of the computer SCREEN: saves a JPEG file on disk, nothing appears in chat. A plain print is scope:"display" (ONE screen — the one in use; screen picks another monitor); use "all" only when the user asks for every monitor, or "window" with app for one program window (works behind the foreground). Returns the absolute file path(s): show them with desktop_show_image, or pass a path to a tool that accepts a file (e-mail attachment, documents). Respects the allowed apps list: window captures require the target app to be allowed; screen captures require the active app to be allowed and include every visible window.',
@@ -5775,6 +5815,7 @@ const TOOLS = [
     },
     {
       name: 'desktop_show_image',
+      permission: 'allow',
       target: 'client',
       clientType: 'desktop',
       description: 'Shows captured screenshots/prints to the USER as image cards in chat. Use when the user wants to SEE a print: take it first with desktop_screenshot and pass the returned path(s) here. Accepts image files (.png, .jpg, .jpeg, .webp, .gif, .bmp) as absolute paths or file names inside the captures folder; at most 6 images per call and extra paths are reported as dropped.',
@@ -5786,6 +5827,16 @@ const TOOLS = [
           title: { type: 'string', description: 'Optional card title' },
         },
       },
+    },
+    {
+      name: 'desktop_page_settings',
+      description: 'Internal UI command (desktop_page_settings).',
+      parameters: {
+        type: 'object',
+        properties: {},
+      },
+      permission: 'allow',
+      uiOnly: true,
     },
 ]
 

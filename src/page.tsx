@@ -7,7 +7,6 @@
  */
 import { Fragment, useEffect, useRef, useState } from 'react'
 import { useExtensionVisibility } from 'momai:sdk'
-import { registerRenderer } from './registry-bridge'
 import { sanitizeInlineSvg } from './components/safeSvg'
 import DesktopRunCard from './components/DesktopRunCard'
 import ImageCard from './components/ImageCard'
@@ -16,9 +15,6 @@ import RunHistory from './components/RunHistory'
 import DesktopControls, { type ControlsView } from './components/DesktopControls'
 import { useDesktopRuns } from './hooks/useDesktopRun'
 import { useI18n } from './hooks/useI18n'
-
-registerRenderer('momai-desktop-run', DesktopRunCard)
-registerRenderer('momai-desktop-image', ImageCard)
 
 /** Rotating usage tips under the hero, same pattern as the MomAI Code page. */
 const TIP_KEYS = [
