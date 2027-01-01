@@ -177,7 +177,7 @@ const NAVIGATION_SETTLE_MS = 2500
 const RUN_FRESHNESS_MS = 10 * 60_000
 const MAX_OBJECTIVE_LENGTH = 200
 const SNAPSHOT_MAX_NODES = 120
-const SNAPSHOT_MAX_DEPTH = 8
+const SNAPSHOT_MAX_DEPTH = 16
 const SNAPSHOT_MAIN_MAX_LINES = 60
 const SNAPSHOT_FOLLOWUP_MAX_LINES = 40
 const SNAPSHOT_FOLLOWUP_ACTION_LINES = 18
@@ -1345,6 +1345,25 @@ function opaqueScreenWarning() {
   return '\nOPAQUE SCREEN: the tree exposes no buttons or fields (only generic containers). Do not take another snapshot — it will not change. Content exposed lazily may appear after focus moves into it: call desktop_press with key {TAB} on any ref of the current snapshot, then take one fresh desktop_snapshot and continue with its refs. If the user asked what is on screen, you may try desktop_describe once. If the screen is still empty after that, report progress in 2 short sentences and ask the user for help instead of retrying tools.'
 }
 
+function formatOpenWindowsHint(windows: unknown, currentHwnd: number, maxItems = 10): string {
+  const list = Array.isArray(windows) ? windows : []
+  const seen = new Set<number>()
+  const lines: string[] = []
+  for (const w of list) {
+    if (!w || typeof w !== 'object') continue
+    const hwnd = normalizeHwnd((w as any).hwnd)
+    if (!hwnd || hwnd === currentHwnd || seen.has(hwnd)) continue
+    const app = sanitizeInlineText((w as any).app || '', 60)
+    const title = sanitizeInlineText((w as any).title || '', 90)
+    if (!app && !title) continue
+    seen.add(hwnd)
+    lines.push(`- ${app || 'window'}: "${title}"`)
+    if (lines.length >= maxItems) break
+  }
+  if (lines.length === 0) return ''
+  return `\nOther open windows (if the user meant another app or browser, call desktop_snapshot with apps:["<app>"] instead of describing this screen):\n${lines.join('\n')}`
+}
+
 /* Cancellable deadline-aware sleep used by retry/poll loops. Without options
    it behaves like the old sleepMs helper. */
 async function sleepMs(
@@ -2457,12 +2476,39 @@ function isWebAddressSubmit(text: unknown, submit: unknown): boolean {
   return !!checked && checked.ok === true
 }
 
-/* Miss guidance that breaks find loops: one fresh snapshot, then report. */
-function buildFindMissInstruction(query: unknown, truncated: unknown): string {
+/* Miss guidance that breaks find loops: surface real input fields from the
+   current snapshot first so the model does not guess placeholders or burn
+   another slow snapshot call. */
+function buildFindMissInstruction(
+  query: unknown,
+  truncated: unknown,
+  nodes?: unknown,
+  snapshotId?: unknown
+): string {
   const name = String(query || '').slice(0, MAX_QUERY_LABEL_LENGTH) || 'that element'
   const truncatedHint = truncated === true
     ? ' The list was truncated, so a fresh snapshot may reveal more elements.'
     : ''
+  const list = Array.isArray(nodes) ? nodes : []
+  const inputRoles = new Set(['edit', 'combobox', 'document'])
+  const inputs: any[] = []
+  const seen = new Set<number>()
+  for (const n of list) {
+    if (!n || typeof n !== 'object') continue
+    const role = String((n as any).control || '').trim().toLowerCase()
+    const ref = Number((n as any).ref)
+    if (!Number.isFinite(ref) || seen.has(ref)) continue
+    if (inputRoles.has(role)) {
+      seen.add(ref)
+      inputs.push(n)
+      if (inputs.length >= 8) break
+    }
+  }
+  if (inputs.length > 0) {
+    const snapLabel = snapshotId ? ` (snapshotId: ${String(snapshotId)})` : ''
+    const inputLines = inputs.map((n: any) => uiaNodes.formatNodeLine(n))
+    return `No element matching "${name}" in this snapshot.${truncatedHint}\nAvailable input fields already in this snapshot${snapLabel}:\n${markScreenText(inputLines.join('\n'))}\nIf one of these is the field you need, act on its ref directly with desktop_type/desktop_click instead of taking another snapshot. Otherwise take one fresh desktop_snapshot. ${DIR_SHORT_UPDATE}`
+  }
   return `No element matching "${name}" in this snapshot.${truncatedHint} Take a new desktop_snapshot once and act on its refs; if it is still missing, report progress instead of searching again. ${DIR_SHORT_UPDATE}`
 }
 
@@ -3568,20 +3614,11 @@ async function handleDesktopDescribe(ctx: ToolContext): Promise<ToolResult> {
       instruction: `Could not capture the target: ${(shot && shot.error) || 'unknown error'}`,
     }
   }
-  const res = await uiaProvider.describeImage(question, shot.dataUrl)
-  if (res.ok) {
-    return {
-      tool: toolName,
-      instruction: `Screen (${label || 'unknown'}):\n${res.text}${captureWarning ? `\nNote: ${captureWarning}` : ''}`,
-    }
+  return {
+    tool: toolName,
+    frames: [{ dataUrl: shot.dataUrl, caption: label || 'screen' }],
+    instruction: `Screenshot attached (${label || 'unknown'}). Answer the user directly from this image: ${question || 'Describe what is on screen.'}${captureWarning ? `\nNote: ${captureWarning}` : ''}`,
   }
-  if (res.unavailable) {
-    return {
-      tool: toolName,
-      instruction: 'No vision-capable model is active right now, so I cannot see screenshots. The accessibility tree (desktop_snapshot) still works for normal programs.',
-    }
-  }
-  return { tool: toolName, instruction: `Could not describe the screen: ${res.error}` }
 }
 
 async function handleDesktopScreenshot(ctx: ToolContext): Promise<ToolResult> {
@@ -5032,7 +5069,20 @@ async function handleDesktopSnapshot(ctx: ToolContext): Promise<ToolResult> {
   })
   const list = uiaNodes.formatSnapshotForLlm(snapshot, SNAPSHOT_MAIN_MAX_LINES)
   const tail = snapshot.truncated ? '\n(List truncated: use desktop_find to search.)' : ''
-  const opaque = uiaNodes.isTreeOpaque(snapshot.nodes) ? opaqueScreenWarning() : ''
+  const isOpaque = uiaNodes.isTreeOpaque(snapshot.nodes)
+  let openWindowsHint = ''
+  if (isOpaque && !scopedHwnd && scope !== 'desktop') {
+    try {
+      const listed = await uiaProvider.listWindows()
+      if (listed && listed.ok === true && Array.isArray(listed.windows)) {
+        const allowed = listed.windows.filter((w: any) => desktopRuns.isAppAllowed(settings, w && w.app))
+        openWindowsHint = formatOpenWindowsHint(allowed, snapshot.hwnd)
+      }
+    } catch (err) {
+      void debugLog(`opaque snapshot listWindows failed: ${errorText(err)}`, momai)
+    }
+  }
+  const opaque = isOpaque ? `${opaqueScreenWarning()}${openWindowsHint}` : ''
   /* No card here: only tools that explicitly return one (desktop_get_run,
      desktop_act done/stopped) attach a run card. */
   return {
@@ -5060,7 +5110,15 @@ async function handleDesktopFind(ctx: ToolContext): Promise<ToolResult> {
   }
   const matches = uiaNodes.findNodes(resolved.snapshot.nodes, query, params.role)
   if (matches.length === 0) {
-    return { tool: toolName, instruction: buildFindMissInstruction(query, resolved.snapshot.truncated) }
+    return {
+      tool: toolName,
+      instruction: buildFindMissInstruction(
+        query,
+        resolved.snapshot.truncated,
+        resolved.snapshot.nodes,
+        resolved.snapshotId
+      ),
+    }
   }
   const lines = matches.map((n: any) => uiaNodes.formatNodeLine(n))
   /* Pure cache lookup: no timeline mutation, no replay frame capture. */
@@ -5259,27 +5317,43 @@ async function handleDesktopPointerTool(ctx: ToolContext): Promise<ToolResult> {
       followup = ingestReturnedTree(run, result, resolved.snapshot.scope, 18, settings)
         || await followupScreen(run, resolved.snapshot.scope, SNAPSHOT_FOLLOWUP_ACTION_LINES, settings)
     }
+    const confirmedTarget = String(result.name || '').trim() || node.name || node.control
+    const confirmedLabel = sanitizeInlineText(toolName === 'desktop_click'
+      ? t('clicked', confirmedTarget)
+      : toolName === 'desktop_type'
+        ? t('typed', confirmedTarget)
+        : t('pressed', confirmedTarget), 160)
     if (followup && (followup as any).blocked) {
       const appLabel = sanitizeInlineText((followup as any).appName || 'unknown', 120)
-      desktopRuns.appendStep(run.id, { kind: 'error', label: `${actionLabel} — follow-up blocked: app "${appLabel}" not in allowed list` })
+      desktopRuns.appendStep(run.id, { kind: 'error', label: `${confirmedLabel} — follow-up blocked: app "${appLabel}" not in allowed list` })
       return {
         tool: toolName,
         instruction: `App "${appLabel}" is not in the allowed list. Ask the user to allow it on the MomAI Desktop page. The action was completed, but its follow-up screen was withheld.`,
       }
     }
-    desktopRuns.appendStep(run.id, { kind: 'action', label: `${actionLabel} — done` })
-    await desktopRuns.emitRunEvent(momai, 'desktop_run_step', { runId: run.id, kind: 'action', label: actionLabel })
+    const methodNote = result.method ? `method=${sanitizeInlineText(result.method, 32)}` : ''
+    const deliveryNote = result.delivery ? `delivery=${sanitizeInlineText(result.delivery, 24)}` : ''
+    const matchNote = Number.isFinite(result.matchCount) && result.matchCount > 0 ? `matches=${Math.trunc(result.matchCount)}` : ''
+    const patternNote = Array.isArray(result.patternErrors) && result.patternErrors.length > 0
+      ? `patternErrors=${sanitizeInlineText(result.patternErrors.join('; '), 240)}`
+      : ''
+    const diagParts = [methodNote, deliveryNote, matchNote, patternNote].filter(Boolean)
+    if (diagParts.length > 0) {
+      void debugLog(`${toolName} ok (${diagParts.join(' ')}) target="${sanitizeInlineText(confirmedTarget, 120)}"`, momai)
+    }
+    desktopRuns.appendStep(run.id, { kind: 'action', label: `${confirmedLabel} — done` })
+    await desktopRuns.emitRunEvent(momai, 'desktop_run_step', { runId: run.id, kind: 'action', label: confirmedLabel })
     if (settings.recordVisuals !== false) {
-      await captureRunFrame(run, actionLabel, stepContext(resolved.snapshot.appName, resolved.snapshot.windowTitle))
+      await captureRunFrame(run, confirmedLabel, stepContext(resolved.snapshot.appName, resolved.snapshot.windowTitle))
     }
     const pasteNote = result && result.method === 'clipboard-paste'
       ? (result.pasteVerified === true ? '\nColagem em bloco verificada pela leitura de volta.' : (result.pasteVerified === false ? '\nColagem em bloco executada; a leitura de volta nao confirmou o texto (confira a tela).' : ''))
       : ''
     const nextStep = followup.text
-      ? `${actionLabel} done.\nNOVA TELA (as refs antigas morreram, use SOMENTE estas):\n${followup.text}${pasteNote}\nPROXIMO PASSO OBRIGATORIO: continue a tarefa AGORA com a chamada acima, escrevendo 1 linha de progresso junto (rodadas mudas cortam suas tools). Quando a tarefa estiver CONCLUIDA (nada mais a fazer), chame desktop_stop_run para encerrar a execucao. ${DIR_NO_FINAL_YET}`
+      ? `${confirmedLabel} done.\nNOVA TELA (as refs antigas morreram, use SOMENTE estas):\n${followup.text}${pasteNote}\nPROXIMO PASSO OBRIGATORIO: continue a tarefa AGORA com a chamada acima, escrevendo 1 linha de progresso junto (rodadas mudas cortam suas tools). Quando a tarefa estiver CONCLUIDA (nada mais a fazer), chame desktop_stop_run para encerrar a execucao. ${DIR_NO_FINAL_YET}`
       : JSON.stringify({
         ok: true,
-        action: actionLabel,
+        action: confirmedLabel,
         runId: run.id,
         next: 'A tela mudou e as refs antigas morreram: chame desktop_snapshot AGORA e use as novas refs para o proximo passo (ex.: desktop_type para digitar). Quando concluir a tarefa, chame desktop_stop_run para encerrar a execucao. Nao responda ao usuario antes de concluir.',
       })
@@ -6125,6 +6199,7 @@ module.exports.__internals = {
   pickSnapshotHwnd,
   resolveStaleBinding,
   isForegroundConsent,
+  formatOpenWindowsHint,
   computeFramesTruncation,
   shouldFlagOpaqueScreen,
   shouldRebindWindow,

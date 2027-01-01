@@ -159,12 +159,16 @@ describe('desktop_describe / desktop_screenshot allowlist enforcement', () => {
 
   it('allows an allowed display description, sanitizes screen and warns about visible windows', async () => {
     const calls: Array<{ screen: unknown; opts: unknown }> = []
+    let described = 0
     provider.dumpTree = async () => ({ ok: true, appName: 'notepad' })
     provider.captureDisplayDataUrl = async (screen: unknown, opts: unknown) => {
       calls.push({ screen, opts })
       return { ok: true, dataUrl: 'data:image/jpeg;base64,AA', display: 1 }
     }
-    provider.describeImage = async () => ({ ok: true, text: 'a document' })
+    provider.describeImage = async () => {
+      described += 1
+      return { ok: true, text: 'a document' }
+    }
     const result = await runtime.execute({
       toolName: 'desktop_describe',
       args: { screen: '-3' },
@@ -173,7 +177,8 @@ describe('desktop_describe / desktop_screenshot allowlist enforcement', () => {
     })
     expect(calls).toHaveLength(1)
     expect(calls[0].screen).toBeUndefined()
-    expect(String(result.instruction)).toContain('a document')
+    expect(described).toBe(0)
+    expect((result as any).frames).toEqual([{ dataUrl: 'data:image/jpeg;base64,AA', caption: expect.any(String) }])
     expect(String(result.instruction)).toMatch(/every visible window/i)
   })
 

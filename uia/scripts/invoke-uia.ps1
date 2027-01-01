@@ -27,6 +27,7 @@ Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Windows.Forms
 . (Join-Path $PSScriptRoot 'uia-common.ps1')
 Import-MomaiUiaNative
+try { [Win32Input]::SetProcessDPIAware() | Out-Null } catch {}
 
 $script:boundStale = $false
 $script:bindHwnd = 0
@@ -34,6 +35,8 @@ $script:userGuardStarted = $false
 $script:userGuardStopped = $false
 $script:userGuardRequired = $false
 $script:userInterrupted = $false
+$script:lastFindMatchCount = 0
+$script:lastPatternErrors = @()
 
 function Start-ActionInputGuard {
   if ($script:userGuardStarted) { return }
@@ -134,7 +137,8 @@ function Find-Child {
       $match = $true
       if ($Segment.automationId -and $Segment.automationId -ne '') {
         if ($cAutoId -ne $Segment.automationId) { $match = $false }
-      } elseif ($Segment.name -and $Segment.name -ne '') {
+      }
+      if ($match -and $Segment.name -and $Segment.name -ne '') {
         if ($cName -ne $Segment.name) { $match = $false }
       }
       if ($match -and $Segment.control -and $Segment.control -ne '') {
@@ -144,10 +148,11 @@ function Find-Child {
       try { $child = $walker.GetNextSibling($child) } catch { $child = $null }
     }
   } catch {}
+  $script:lastFindMatchCount = $matches.Count
   if ($matches.Count -eq 0) { return $null }
   $idx = 0
   try { $idx = [int]$Segment.index } catch { $idx = 0 }
-  if ($idx -lt 0 -or $idx -ge $matches.Count) { $idx = 0 }
+  if ($idx -lt 0 -or $idx -ge $matches.Count) { return $null }
   return $matches[$idx]
 }
 
@@ -339,10 +344,7 @@ function Get-WindowHwnd {
 
 function Invoke-Click {
   param($Element, [bool]$NoForeground, [string]$NoForegroundError)
-  if (Test-ActionInterrupted) {
-    $script:userInterrupted = $true
-    throw 'user_interrupted: user input detected before acting; stopped without touching input.'
-  }
+  $script:lastPatternErrors = @()
   try {
     $pat = $null
     if ($Element.TryGetCurrentPattern(
@@ -350,7 +352,7 @@ function Invoke-Click {
       $pat.Invoke()
       return @{ method = 'invoke'; delivery = 'background' }
     }
-  } catch {}
+  } catch { $script:lastPatternErrors += ("invoke:" + [string]$_.Exception.Message) }
   try {
     $pat = $null
     if ($Element.TryGetCurrentPattern(
@@ -358,7 +360,7 @@ function Invoke-Click {
       $pat.Select()
       return @{ method = 'select'; delivery = 'background' }
     }
-  } catch {}
+  } catch { $script:lastPatternErrors += ("select:" + [string]$_.Exception.Message) }
   try {
     $pat = $null
     if ($Element.TryGetCurrentPattern(
@@ -366,7 +368,7 @@ function Invoke-Click {
       $pat.Toggle()
       return @{ method = 'toggle'; delivery = 'background' }
     }
-  } catch {}
+  } catch { $script:lastPatternErrors += ("toggle:" + [string]$_.Exception.Message) }
   # Mouse fallback needs the real cursor on the right window: only now
   # disturb focus, never for the pattern paths above. The previous cursor
   # and foreground window are restored right after the click.
@@ -400,10 +402,6 @@ function Invoke-Click {
 
 function Invoke-Type {
   param($Element, [string]$Text, [bool]$Submit, [bool]$NoForeground, [string]$NoForegroundError)
-  if (Test-ActionInterrupted) {
-    $script:userInterrupted = $true
-    throw 'user_interrupted: user input detected before acting; stopped without touching input.'
-  }
   $pat = $null
   $hasValue = $false
   try {
@@ -1007,7 +1005,7 @@ try {
   $actionInputTick = Get-UiaLastInputTick
   $interruptedAfterAction = Test-ActionInterrupted
   if (Stop-ActionInputGuard) { $interruptedAfterAction = $true }
-  if ($interruptedAfterAction) {
+  if ($interruptedAfterAction -and [string]$info.delivery -eq 'foreground') {
     $script:userInterrupted = $true
     throw 'user_interrupted: user input detected during the action; stopped immediately and left control with the user.'
   }
@@ -1041,9 +1039,13 @@ try {
     method        = [string]$info.method
     delivery      = [string]$info.delivery
     name          = $name
+    matchCount    = [int]$script:lastFindMatchCount
     hwnd          = 0
     boundStale    = [bool]$script:boundStale
     lastInputTick = [long]$actionInputTick
+  }
+  if ($script:lastPatternErrors.Count -gt 0) {
+    $output.patternErrors = @($script:lastPatternErrors)
   }
   if ($null -ne $postTree -and $postTree.hwnd) { $output.hwnd = [long]$postTree.hwnd }
   if ($null -ne $info.restored) { $output.restored = [bool]$info.restored }

@@ -52,7 +52,7 @@ export function initialFormState(): ControlsFormState {
     visuals: true,
     safeStop: true,
     backgroundOnly: false,
-    askBeforeForeground: true,
+    askBeforeForeground: false,
     maxSteps: '50',
     maxMinutes: '10',
   }
@@ -67,7 +67,7 @@ export function formStateFromSettings(
     visuals: s.recordVisuals !== false,
     safeStop: s.safeStop !== false,
     backgroundOnly: s.backgroundOnly === true,
-    askBeforeForeground: s.askBeforeForeground !== false,
+    askBeforeForeground: s.askBeforeForeground === true,
     maxSteps: String(s.maxSteps ?? 50),
     maxMinutes: String(s.maxRunMinutes ?? 10),
   }

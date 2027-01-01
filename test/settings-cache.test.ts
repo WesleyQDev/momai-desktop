@@ -20,9 +20,9 @@ function deferred<T>() {
 }
 
 describe('normalizeSettings safe defaults', () => {
-  it('defaults foreground approval on and guards null/ambiguous values', () => {
+  it('defaults foreground approval off and guards null/ambiguous values', () => {
     const defaults = runs.defaultSettings()
-    expect(defaults.askBeforeForeground).toBe(true)
+    expect(defaults.askBeforeForeground).toBe(false)
     expect(defaults.backgroundOnly).toBe(false)
     expect(defaults.allowedApps).toEqual([])
 
@@ -41,7 +41,7 @@ describe('normalizeSettings safe defaults', () => {
     expect(normalized.maxRunMinutes).toBe(10)
     expect(normalized.safeStop).toBe(true)
     expect(normalized.backgroundOnly).toBe(false)
-    expect(normalized.askBeforeForeground).toBe(true)
+    expect(normalized.askBeforeForeground).toBe(false)
   })
 
   it('accepts stringified host booleans and explicit opt-outs', () => {
@@ -98,7 +98,7 @@ describe('settings cache and storage failures', () => {
       },
     }
     const fallback = await runs.loadSettings(momai)
-    expect(fallback.askBeforeForeground).toBe(true)
+    expect(fallback.askBeforeForeground).toBe(false)
     expect(fallback.allowedApps).toEqual([])
     const retried = await runs.loadSettings(momai)
     expect(gets).toBe(2)

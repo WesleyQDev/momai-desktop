@@ -157,9 +157,10 @@ function defaultSettings() {
     maxRunMinutes: 10,
     safeStop: true,
     backgroundOnly: false,
-    /* Safe contract: foreground takeovers require explicit user consent
-       (allowForeground:true) unless the user explicitly turns this off. */
-    askBeforeForeground: true,
+    /* By default, allow temporary foreground takeover (and restore focus
+       right after) without interrupting the user; users can still enable
+       askBeforeForeground or backgroundOnly in settings. */
+    askBeforeForeground: false,
   }
 }
 
@@ -201,7 +202,7 @@ function normalizeSettings(input: unknown): any {
     maxRunMinutes: clampInt(stored.maxRunMinutes, 10, 0, 120),
     safeStop: asBool(stored.safeStop, true),
     backgroundOnly: asBool(stored.backgroundOnly, false),
-    askBeforeForeground: asBool(stored.askBeforeForeground, true),
+    askBeforeForeground: asBool(stored.askBeforeForeground, false),
   }
 }
 
@@ -315,13 +316,13 @@ async function saveSettings(momai: any, patch: unknown): Promise<any> {
 /* Foreground consent policy shared by every automation path.
    - backgroundOnly strictly forbids mouse/keyboard takeover (even with
      allowForeground), matching its documented "never" promise.
-   - askBeforeForeground defaults to true: ambiguous/missing/null settings
-     fail closed and need explicit allowForeground:true.
-   - explicit askBeforeForeground:false means the user opted out of asking. */
+   - askBeforeForeground defaults to false so foreground fallback runs and
+     restores focus smoothly without asking on every click.
+   - explicit askBeforeForeground:true requires explicit allowForeground:true. */
 function shouldBlockForegroundPolicy(settings: unknown, explicitConsent: unknown): boolean {
   const s: any = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {}
   if (asBool(s.backgroundOnly, false) === true) return true
-  const ask = asBool(s.askBeforeForeground, true)
+  const ask = asBool(s.askBeforeForeground, false)
   if (ask === false) return false
   return !(asBool(explicitConsent, false) === true)
 }

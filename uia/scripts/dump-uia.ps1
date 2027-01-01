@@ -10,7 +10,7 @@
 #>
 param(
   [string]$Scope = 'active',
-  [int]$MaxDepth = 7,
+  [int]$MaxDepth = 16,
   [int]$MaxNodes = 400,
   [long]$Hwnd = 0
 )
@@ -22,6 +22,7 @@ Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 . (Join-Path $PSScriptRoot 'uia-common.ps1')
 Import-MomaiUiaNative
+try { [Win32Input]::SetProcessDPIAware() | Out-Null } catch {}
 
 $MaxDepth = Clamp-UiaInt $MaxDepth 7 0 16
 $MaxNodes = Clamp-UiaInt $MaxNodes 400 1 1000

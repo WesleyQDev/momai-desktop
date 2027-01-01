@@ -97,7 +97,7 @@ describe('model-facing desktop_settings is read-only', () => {
     const payload = parse(result)
     expect(payload.settings.allowedApps).toEqual(['winword'])
     expect(payload.settings.maxSteps).toBe(12)
-    expect(payload.settings.askBeforeForeground).toBe(true)
+    expect(payload.settings.askBeforeForeground).toBe(false)
   })
 })
 

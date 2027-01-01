@@ -174,7 +174,7 @@ async function dumpTree(scope: string, hwnd: unknown) {
   const safeScope = scope === 'desktop' ? 'desktop' : 'active'
   const args = [
     '-Scope', safeScope,
-    '-MaxDepth', '7',
+    '-MaxDepth', '16',
     '-MaxNodes', '400',
   ]
   const id = normalizeWindowHandle(hwnd, { allowOmitted: true })

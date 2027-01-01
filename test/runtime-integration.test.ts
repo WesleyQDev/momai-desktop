@@ -176,7 +176,8 @@ describe('execute-level desktop tool handlers (registry dispatch)', () => {
       content: '',
       momai,
     })
-    expect(describe.instruction).toContain('No vision-capable model')
+    expect(describe.frames).toEqual([{ dataUrl: 'data:image/jpeg;base64,AAA', caption: expect.any(String) }])
+    expect(describe.instruction).toContain('Screenshot attached')
 
     const snap = await runtime.execute({ toolName: 'desktop_snapshot', args: {}, content: '', momai })
     expect(snap.instruction).toContain('App: notepad')

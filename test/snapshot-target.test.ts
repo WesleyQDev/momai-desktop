@@ -7,10 +7,12 @@ const runtime = require('../runtime.ts') as {
     pickSnapshotHwnd: (scope: unknown, explicitHwnd: unknown, boundHwnd: unknown) => number
     resolveStaleBinding: (appName: unknown, windows: unknown) => number
     isForegroundConsent: (value: unknown) => boolean
+    formatOpenWindowsHint: (windows: unknown, currentHwnd: number, maxItems?: number) => string
+    buildFindMissInstruction: (query: unknown, truncated: unknown, nodes?: unknown, snapshotId?: unknown) => string
   }
 }
 
-const { pickSnapshotHwnd, resolveStaleBinding, isForegroundConsent } = runtime.__internals
+const { pickSnapshotHwnd, resolveStaleBinding, isForegroundConsent, formatOpenWindowsHint, buildFindMissInstruction } = runtime.__internals
 
 describe('pickSnapshotHwnd', () => {
   it('reads the bound task window instead of the foreground by default', () => {
@@ -73,5 +75,49 @@ describe('isForegroundConsent', () => {
     expect(isForegroundConsent(null)).toBe(false)
     expect(isForegroundConsent(0)).toBe(false)
     expect(isForegroundConsent(1)).toBe(true)
+  })
+})
+
+describe('formatOpenWindowsHint', () => {
+  it('lists other open windows excluding the current handle and duplicates', () => {
+    const hint = formatOpenWindowsHint([
+      { hwnd: 10, app: 'app-a', title: 'Current Window' },
+      { hwnd: 20, app: 'browser-x', title: 'Tab 1' },
+      { hwnd: 20, app: 'browser-x', title: 'Tab 1 duplicate' },
+      { hwnd: 30, app: 'browser-x', title: 'Second Window' },
+    ], 10)
+    expect(hint).toContain('apps:["<app>"]')
+    expect(hint).not.toContain('Current Window')
+    expect(hint).toContain('- browser-x: "Tab 1"')
+    expect(hint).toContain('- browser-x: "Second Window"')
+  })
+
+  it('returns empty string when no other windows exist', () => {
+    expect(formatOpenWindowsHint([{ hwnd: 10, app: 'app-a', title: 'Only' }], 10)).toBe('')
+    expect(formatOpenWindowsHint([], 10)).toBe('')
+  })
+})
+
+describe('buildFindMissInstruction', () => {
+  it('surfaces available input controls from the current snapshot on a text miss', () => {
+    const msg = buildFindMissInstruction(
+      'digite',
+      false,
+      [
+        { ref: 10, control: 'Button', name: 'OK', rect: { x: 0, y: 0, w: 40, h: 20 } },
+        { ref: 42, control: 'Edit', name: 'Insira um comando para o Gemini', rect: { x: 10, y: 20, w: 300, h: 24 } },
+      ],
+      'snap-123'
+    )
+    expect(msg).toContain('snap-123')
+    expect(msg).toContain('[42]')
+    expect(msg).toContain('Insira um comando para o Gemini')
+    expect(msg).toContain('instead of taking another snapshot')
+  })
+
+  it('keeps the compact fallback when no input controls exist', () => {
+    const msg = buildFindMissInstruction('missing', false, [], 'snap-123')
+    expect(msg).toContain('No element matching "missing"')
+    expect(msg).toContain('Take a new desktop_snapshot once')
   })
 })

@@ -111,6 +111,42 @@ public static class Win32Input {
   public static extern bool IsWindow(IntPtr hWnd);
   [DllImport("user32.dll")]
   public static extern bool SetProcessDPIAware();
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")]
+  public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder lpString, int nMaxCount);
+  [DllImport("user32.dll")]
+  public static extern int GetWindowTextLength(IntPtr hWnd);
+  [DllImport("user32.dll")]
+  public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+  public const int GWL_EXSTYLE = -20;
+  public const int WS_EX_TOOLWINDOW = 0x00000080;
+
+  public static IntPtr[] EnumVisibleWindowHandles() {
+    var handles = new System.Collections.Generic.List<IntPtr>();
+    EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
+      try {
+        if (!IsWindowVisible(hWnd)) return true;
+        int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
+        if ((exStyle & WS_EX_TOOLWINDOW) != 0) return true;
+        if (GetWindowTextLength(hWnd) <= 0) return true;
+        handles.Add(hWnd);
+      } catch {}
+      return true;
+    }, IntPtr.Zero);
+    return handles.ToArray();
+  }
+
+  public static string GetWindowTitleText(IntPtr hWnd) {
+    try {
+      int len = GetWindowTextLength(hWnd);
+      if (len <= 0) return "";
+      var sb = new System.Text.StringBuilder(len + 1);
+      int copied = GetWindowText(hWnd, sb, sb.Capacity);
+      return copied > 0 ? sb.ToString(0, copied) : "";
+    } catch { return ""; }
+  }
 
   private static readonly object GuardLock = new object();
   private static readonly ManualResetEvent GuardReady = new ManualResetEvent(false);
@@ -449,12 +485,17 @@ function Get-CompactTree {
   $script:count = 0
   $script:truncated = $false
   $script:maxNodes = $MaxNodes
+  $maxRawVisited = [Math]::Max($MaxNodes * 6, 1200)
+  $rawVisited = 0
   $collector = New-Object System.Collections.ArrayList
+  $queue = New-Object System.Collections.Queue
   $walker = Get-ControlWalker
+  $interactive = $script:MomaiUiaInteractiveControls
+
   try {
     $child = $walker.GetFirstChild($Root)
     $indexByKey = @{}
-    while ($null -ne $child -and -not $script:truncated) {
+    while ($null -ne $child) {
       $childName = ''
       $childControl = ''
       $childAutoId = ''
@@ -471,8 +512,82 @@ function Get-CompactTree {
         automationId = $childAutoId
         index        = $indexByKey[$key]
       }
-      Convert-Compact $child 0 @($seg) $MaxDepth $collector
+      $queue.Enqueue(@{ el = $child; depth = 0; path = @($seg) })
       try { $child = $walker.GetNextSibling($child) } catch { $child = $null }
+    }
+
+    while ($queue.Count -gt 0) {
+      if ($collector.Count -ge $MaxNodes -or $rawVisited -ge $maxRawVisited) {
+        $script:truncated = $true
+        break
+      }
+      $item = $queue.Dequeue()
+      $el = $item.el
+      $depth = [int]$item.depth
+      $elPath = $item.path
+      if ($depth -gt $MaxDepth) { continue }
+      $rawVisited++
+
+      $current = $null
+      try { $current = $el.Current } catch { continue }
+      $ctrl = Get-ControlKey $el
+      $ctrlKey = (Remove-Diacritics $ctrl) -replace '\s+', ''
+      $name = Limit-UiaText ([string]$current.Name) $script:MomaiUiaMaxNameLength
+      $autoId = Limit-UiaText ([string]$current.AutomationId) $script:MomaiUiaMaxAutomationIdLength
+      $rect = Get-UiaRect $el
+      $enabled = [bool]$current.IsEnabled
+      $offscreen = [bool]$current.IsOffscreen
+
+      $isContainerOnly = ($ctrlKey -eq 'pane' -or $ctrlKey -eq 'group' -or $ctrlKey -eq 'custom')
+      $isUseful = (-not $offscreen) -and $enabled -and ($null -ne $rect) -and (
+        ($name.Trim().Length -gt 0) -or (
+          ($interactive -contains $ctrlKey) -and (-not $isContainerOnly)
+        )
+      )
+
+      if ($isUseful) {
+        $script:count++
+        $node = @{
+          control      = $ctrl
+          controlLocal = Limit-UiaText ([string]$current.LocalizedControlType) $script:MomaiUiaMaxControlLocalLength
+          name         = $name
+          automationId = $autoId
+          rect         = $rect
+          enabled      = $enabled
+          offscreen    = $offscreen
+          depth        = $depth
+          path         = $elPath
+          patterns     = @{}
+        }
+        $collector.Add(@{ node = $node; el = $el }) | Out-Null
+      }
+
+      if ($depth -lt $MaxDepth) {
+        try {
+          $sub = $walker.GetFirstChild($el)
+          $subIdx = @{}
+          while ($null -ne $sub) {
+            $sName = ''
+            $sCtrl = ''
+            $sAutoId = ''
+            try {
+              $sName = Limit-UiaText ([string]$sub.Current.Name) $script:MomaiUiaMaxNameLength
+              $sCtrl = Get-ControlKey $sub
+              $sAutoId = Limit-UiaText ([string]$sub.Current.AutomationId) $script:MomaiUiaMaxAutomationIdLength
+            } catch {}
+            $sKey = "$sCtrl|$sName|$sAutoId"
+            if (-not $subIdx.ContainsKey($sKey)) { $subIdx[$sKey] = 0 } else { $subIdx[$sKey]++ }
+            $sSeg = @{
+              control      = $sCtrl
+              name         = $sName
+              automationId = $sAutoId
+              index        = $subIdx[$sKey]
+            }
+            $queue.Enqueue(@{ el = $sub; depth = ($depth + 1); path = ($elPath + @($sSeg)) })
+            try { $sub = $walker.GetNextSibling($sub) } catch { $sub = $null }
+          }
+        } catch {}
+      }
     }
   } catch {}
   $pairs = @($collector | ForEach-Object { $_ })

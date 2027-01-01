@@ -298,4 +298,35 @@ describeWindows('shared script helpers and caching', () => {
     expect(listed.json.ok).toBe(true)
     expect(Array.isArray(listed.json.windows)).toBe(true)
   })
+
+  it('Find-Child matches both automationId and name and rejects out-of-range index', () => {
+    const source = readFileSync(join(scriptsDir, 'invoke-uia.ps1'), 'utf8')
+    expect(source).toContain('if ($match -and $Segment.name -and $Segment.name -ne \'\')')
+    expect(source).not.toContain('} elseif ($Segment.name -and $Segment.name -ne \'\')')
+    expect(source).toContain('if ($idx -lt 0 -or $idx -ge $matches.Count) { return $null }')
+  })
+
+  it('uses DPI awareness and structured diagnostics without browser hardcoding', () => {
+    const invokeSource = readFileSync(join(scriptsDir, 'invoke-uia.ps1'), 'utf8')
+    const dumpSource = readFileSync(join(scriptsDir, 'dump-uia.ps1'), 'utf8')
+    const listSource = readFileSync(join(scriptsDir, 'list-windows.ps1'), 'utf8')
+    expect(invokeSource).toContain('SetProcessDPIAware()')
+    expect(dumpSource).toContain('SetProcessDPIAware()')
+    expect(listSource).toContain('EnumVisibleWindowHandles()')
+    expect(invokeSource).toContain('matchCount')
+    expect(invokeSource).toContain('patternErrors')
+  })
+
+  it('uses BFS traversal with depth 16 in Get-CompactTree and dump-uia defaults', () => {
+    const commonSource = readFileSync(join(scriptsDir, 'uia-common.ps1'), 'utf8')
+    const dumpSource = readFileSync(join(scriptsDir, 'dump-uia.ps1'), 'utf8')
+    expect(commonSource).toContain('New-Object System.Collections.Queue')
+    expect(commonSource).toContain('$isContainerOnly')
+    expect(dumpSource).toContain('[int]$MaxDepth = 16')
+  })
+
+  it('only raises post-action user_interrupted for foreground actions', () => {
+    const invokeSource = readFileSync(join(scriptsDir, 'invoke-uia.ps1'), 'utf8')
+    expect(invokeSource).toContain("if ($interruptedAfterAction -and [string]$info.delivery -eq 'foreground')")
+  })
 })

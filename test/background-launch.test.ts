@@ -139,8 +139,8 @@ describe('foreground escalation guard', () => {
 })
 
 describe('background settings defaults', () => {
-  it('keeps background-first behavior but requires approval before foreground takeover', () => {
+  it('keeps background-first behavior and allows temporary foreground takeover by default', () => {
     expect(runs.defaultSettings().backgroundOnly).toBe(false)
-    expect(runs.defaultSettings().askBeforeForeground).toBe(true)
+    expect(runs.defaultSettings().askBeforeForeground).toBe(false)
   })
 })

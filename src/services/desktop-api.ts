@@ -232,7 +232,7 @@ function parseSettings(value: unknown): DesktopSettings {
     maxRunMinutes: asFiniteNumber(record.maxRunMinutes, 10),
     safeStop: record.safeStop !== false,
     backgroundOnly: record.backgroundOnly === true,
-    askBeforeForeground: record.askBeforeForeground !== false,
+    askBeforeForeground: record.askBeforeForeground === true,
   }
 }
 

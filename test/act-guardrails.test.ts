@@ -68,14 +68,15 @@ describe('shouldBlockForeground (contract recap)', () => {
     expect(shouldBlockForeground({ backgroundOnly: false, askBeforeForeground: false }, undefined)).toBe(false)
   })
 
-  it('fails closed for missing/null/ambiguous settings and consent', () => {
-    expect(shouldBlockForeground(undefined, undefined)).toBe(true)
-    expect(shouldBlockForeground(null, undefined)).toBe(true)
-    expect(shouldBlockForeground({}, undefined)).toBe(true)
-    expect(shouldBlockForeground({ askBeforeForeground: null }, undefined)).toBe(true)
+  it('allows by default and blocks when askBeforeForeground is explicitly true', () => {
+    expect(shouldBlockForeground(undefined, undefined)).toBe(false)
+    expect(shouldBlockForeground(null, undefined)).toBe(false)
+    expect(shouldBlockForeground({}, undefined)).toBe(false)
+    expect(shouldBlockForeground({ askBeforeForeground: null }, undefined)).toBe(false)
     expect(shouldBlockForeground({ askBeforeForeground: 'True' }, undefined)).toBe(true)
     expect(shouldBlockForeground({ askBeforeForeground: 'True' }, 'True')).toBe(false)
-    expect(shouldBlockForeground({ askBeforeForeground: null }, true)).toBe(false)
+    expect(shouldBlockForeground({ askBeforeForeground: true }, undefined)).toBe(true)
+    expect(shouldBlockForeground({ askBeforeForeground: true }, true)).toBe(false)
     expect(shouldBlockForeground({ askBeforeForeground: 'False' }, undefined)).toBe(false)
   })
 })

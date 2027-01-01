@@ -12,7 +12,7 @@ describe('settings controls model', () => {
   it('fills form defaults with safe foreground approval on and null-safe settings', () => {
     const defaults = formStateFromSettings(null)
     expect(defaults.backgroundOnly).toBe(false)
-    expect(defaults.askBeforeForeground).toBe(true)
+    expect(defaults.askBeforeForeground).toBe(false)
     expect(defaults.maxSteps).toBe('50')
     expect(defaults.maxMinutes).toBe('10')
 
